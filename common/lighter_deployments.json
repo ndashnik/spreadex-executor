@@ -1,0 +1,27 @@
+{
+  "LIGHTER": {
+    "api_url": "https://mainnet.zklighter.elliot.ai",
+    "chain_id": 304,
+    "quote_asset": "USDC",
+    "read_requests_per_second": 0.625,
+    "trading_requests_per_second": 0.5,
+    "plus_rest_budget": 24000,
+    "plus_send_budget": 4000,
+    "premium_send_by_stake": [[0, 4000], [1000, 5000], [3000, 6000], [10000, 7000], [30000, 8000], [100000, 12000], [300000, 24000], [500000, 72000]],
+    "trade_url": "https://app.lighter.xyz/trade/{raw}",
+    "streams": "spot,perp"
+  },
+  "LIGHTERRH": {
+    "api_url": "https://api.rh.lighter.xyz",
+    "chain_id": 466324,
+    "quote_asset": "USDG",
+    "read_requests_per_second": 0.25,
+    "trading_requests_per_second": 0.25,
+    "plus_rest_budget": 120000,
+    "plus_send_budget": 8000,
+    "premium_send_by_stake": [[0, 4000]],
+    "rest_weights": {"account": 150, "trades": 600},
+    "trade_url": "https://robinhoodchain.lighter.xyz/trade/{raw}",
+    "streams": "perp"
+  }
+}

@@ -1,0 +1,8 @@
+include README.md README-ru.md SECURITY.md SECURITY-ru.md
+include requirements.lock
+include Dockerfile .dockerignore compose.yml manage.sh
+include .gitignore
+recursive-include licenses *.md *.txt
+prune build
+prune tests
+recursive-include migrations *.sql

@@ -1,0 +1,18 @@
+{
+  "_comment": "Configured taker fees in percent, used where an account has no rate of its own. Lighter fees always come from the account. Read once at startup. Override with TRADING_FEES_FILE.",
+  "takerPct": {
+    "aster":   {"spot": 0.1,  "perp": 0.04},
+    "binalpha": {"dex": 0.01},
+    "binance": {"spot": 0.1,  "perp": 0.05},
+    "bitget":  {"spot": 0.1,  "perp": 0.1},
+    "bybit":   {"spot": 0.18, "perp": 0.1},
+    "gate":    {"spot": 0.1,  "perp": 0.05},
+    "hyper":   {"spot": 0.070, "perp": 0.045},
+    "kucoin":  {"spot": 0.1,  "perp": 0.06},
+    "lighter": {"spot": 0.0, "perp": 0.0},
+    "lighterrh": {"perp": 0.0},
+    "mexc":    {"spot": 0.05, "perp": 0.08},
+    "okx":     {"spot": 0.1,  "perp": 0.05},
+    "phemex":  {"spot": 0.1,  "perp": 0.06}
+  }
+}

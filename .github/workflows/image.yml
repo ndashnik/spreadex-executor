@@ -1,0 +1,83 @@
+name: Executor image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+      TAG: sha-${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build and check the CLI
+        run: |
+          bash -n manage.sh
+          docker build --platform linux/amd64 -t "$IMAGE:$TAG" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+          docker run --rm --network none "$IMAGE:$TAG" --help
+
+      - name: Check fresh installation and repeat migrations
+        run: |
+          postgres=$(docker compose -f compose.yml config --no-interpolate --images postgres)
+          password=$(openssl rand -hex 24)
+          db=$(docker run -d --rm --network none --tmpfs /var/lib/postgresql/data \
+            -e POSTGRES_PASSWORD="$password" "$postgres")
+          trap 'docker stop -t 3 "$db" >/dev/null' EXIT
+          timeout 60 bash -c 'until docker exec "$1" pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done' _ "$db"
+          migrate() {
+            docker run --rm --network "container:$db" \
+              -e EXECUTOR_MIGRATION_DSN="postgresql://postgres:$password@127.0.0.1/postgres" "$IMAGE:$TAG" migrate
+          }
+          migrate
+          docker exec "$db" psql -U postgres -Atc 'select name from schema_migrations order by name' \
+            | diff -u <(printf '%s\n' migrations/*.sql | cut -d/ -f2) -
+          migrate > "$RUNNER_TEMP/repeat.log"
+          test ! -s "$RUNNER_TEMP/repeat.log"
+
+      - name: Publish the tested image and verify its digest
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/ghcr"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout ghcr.io' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          # Retry the same tested image if the registry loses a layer during upload.
+          for attempt in 1 2 3; do
+            if docker push "$IMAGE:$TAG"; then
+              ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$TAG")
+              [[ "$ref" == "$IMAGE@"* && "${ref#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]
+              if docker pull "$ref"; then break; fi
+            fi
+            if (( attempt == 3 )); then exit 1; fi
+            echo "::warning::GHCR push or pull failed on attempt $attempt. Retrying the same image."
+            sleep $((10 * attempt))
+          done
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref")" = "$GITHUB_SHA"
+          echo '### Unsigned release entry' >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          docker run --rm --network none --entrypoint python "$ref" -c '
+          import json, sys
+          from importlib.metadata import version
+          from executor.protocol import PROTOCOL_VERSION
+          print(json.dumps(dict(version=version("spreadex-executor"), protocol=PROTOCOL_VERSION, image=sys.argv[1])))
+          ' "$ref" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

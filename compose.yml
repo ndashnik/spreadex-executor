@@ -1,0 +1,102 @@
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585
+    restart: unless-stopped
+    environment:
+      EXECUTOR_PILOT_METRICS: ${EXECUTOR_PILOT_METRICS:-1}
+      POSTGRES_DB: executor
+      POSTGRES_PASSWORD: ${EXECUTOR_POSTGRES_ADMIN_PASSWORD:?Run manage.sh install}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - pg-stats:/run/pg-stats
+    healthcheck:
+      # Share two counters only. The executor never sees PGDATA or the Docker socket.
+      test:
+        - CMD-SHELL
+        - |
+          if [ "$$EXECUTOR_PILOT_METRICS" = 1 ] && [ -r /sys/fs/cgroup/memory.current ]; then (
+            cd /sys/fs/cgroup || exit
+            now=$$(date +%s)
+            last=0
+            if [ -r /run/pg-stats/sample ]; then read -r last rest < /run/pg-stats/sample; fi
+            if [ "$$((now-last))" -ge 30 ]; then
+              awk -v now="$$now" '
+                FILENAME=="memory.current" { ram=$$1 }
+                $$1=="inactive_file" { ram-=$$2 }
+                $$1=="usage_usec" { cpu=$$2 }
+                END { if (ram>0 && cpu!="") printf "%.0f %.0f %.0f\n", now, ram, cpu }
+              ' memory.current memory.stat cpu.stat > /run/pg-stats/new &&
+                mv /run/pg-stats/new /run/pg-stats/sample
+            fi
+          ) || :
+          fi
+          exec pg_isready -h 127.0.0.1 -U postgres -d executor
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging:
+      driver: local
+
+  executor:
+    image: ${EXECUTOR_IMAGE:?Run manage.sh install}
+    restart: unless-stopped
+    stop_grace_period: 60s
+    ulimits:
+      core: 0
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      EXECUTOR_PILOT_METRICS: ${EXECUTOR_PILOT_METRICS:-1}
+      DATABASE_URL: postgresql://executor_runtime:${EXECUTOR_POSTGRES_RUNTIME_PASSWORD:?Run manage.sh install}@postgres/executor
+      EXECUTOR_ENGINE_URL: ${EXECUTOR_ENGINE_URL:?Run manage.sh install}
+      EXECUTOR_ENGINE_PUBLIC_KEY: /etc/executor/engine.pub
+      EXECUTOR_TELEGRAM_TOKEN: ${EXECUTOR_TELEGRAM_TOKEN:?Run manage.sh install}
+      EXECUTOR_RELEASE_UPDATES: "${EXECUTOR_RELEASE_URL:+${EXECUTOR_RELEASE_KEY:+1}}"
+      EXECUTOR_UPDATE_MARKER: /run/executor-update/pending
+      EXECUTOR_OPEN_SPREAD_TOLERANCE_PCT: ${EXECUTOR_OPEN_SPREAD_TOLERANCE_PCT:-20}
+      EXECUTOR_OPEN_PRICE_TOLERANCE_PCT: ${EXECUTOR_OPEN_PRICE_TOLERANCE_PCT:-0.5}
+      EXECUTOR_LOG_LEVEL: ${EXECUTOR_LOG_LEVEL:-info}
+      EXECUTION_GUARD_LIQUIDATION_POLL_SEC: ${EXECUTION_GUARD_LIQUIDATION_POLL_SEC:-5}
+      EXECUTION_GUARD_REVERIFY_MAX_AGE_SEC: ${EXECUTION_GUARD_REVERIFY_MAX_AGE_SEC:-300}
+      # Forward overrides only. Both installations use the defaults in executor/budget.py.
+      EXECUTION_GUARD_BACKGROUND_BUDGET_FRACTION:
+      EXECUTION_GUARD_PROTECTION_RESERVE_FRACTION:
+      EXECUTION_GUARD_ACCOUNT_REQUESTS_PER_SEC:
+      TRADING_HYPER_IOC_TTL_SEC: ${TRADING_HYPER_IOC_TTL_SEC:-5}
+      TRADING_HYPER_FIRST_RECONCILE_SEC: ${TRADING_HYPER_FIRST_RECONCILE_SEC:-3}
+      TRADING_HYPER_FINAL_RECONCILE_SEC: ${TRADING_HYPER_FINAL_RECONCILE_SEC:-5}
+      TRADING_LIGHTER_REST: ${TRADING_LIGHTER_REST:-}
+      TRADING_LIGHTER_WS: ${TRADING_LIGHTER_WS:-}
+      TRADING_LIGHTERRH_REST: ${TRADING_LIGHTERRH_REST:-}
+      TRADING_LIGHTERRH_WS: ${TRADING_LIGHTERRH_WS:-}
+    volumes:
+      - identity:/var/lib/nda-runtime/identity
+      - pg-stats:/run/pg-stats:ro
+      - type: bind
+        source: ./engine.pub
+        target: /etc/executor/engine.pub
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.executor-update
+        target: /run/executor-update
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: [CMD, python, -I, -m, executor, health]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 6
+    logging:
+      driver: local
+
+volumes:
+  postgres:
+  identity:
+  pg-stats:
