@@ -196,14 +196,17 @@ class PublicHttpClient:
         self, *, exchange: str, market: str, weight: float, url: str,
         params: dict | None = None,
         headers: dict | None = None,
+        missing_code: int | None = None,
         deal_pinned: Callable[[], bool] = lambda: False,
         loads: Callable[[str], object] | None = None,
         budget: SnapshotBudget | None = None,
         on_request_started: Callable[[], None] | None = None,
     ):
+        """With missing_code, reserve None for HTTP 400 with that exact integer code."""
         return await self._request_json(
             'GET', exchange=exchange, market=market, weight=weight, url=url,
-            params=params, headers=headers, deal_pinned=deal_pinned, loads=loads, budget=budget,
+            params=params, headers=headers, missing_code=missing_code,
+            deal_pinned=deal_pinned, loads=loads, budget=budget,
             on_request_started=on_request_started,
         )
 
@@ -218,6 +221,7 @@ class PublicHttpClient:
     async def _request_json(
         self, method: str, *, exchange: str, market: str, weight: float, url: str,
         params: dict | None = None, headers: dict | None = None, body: dict | None = None,
+        missing_code: int | None = None,
         deal_pinned: Callable[[], bool] = lambda: False,
         loads: Callable[[str], object] | None = None,
         budget: SnapshotBudget | None = None,
@@ -238,7 +242,17 @@ class PublicHttpClient:
                     budget,
                     _retry_after_delay(response.headers.get("Retry-After")),
                 )
+            if response.status == 400 and missing_code is not None:
+                # Only a confirmed miss may replace cached instrument rules.
+                try:
+                    error = await response.json()
+                except (aiohttp.ContentTypeError, ValueError):
+                    error = None
+                code = error.get("code") if isinstance(error, dict) else None
+                if type(code) is int and code == missing_code:
+                    return None
             response.raise_for_status()
-            if loads is not None:
-                return loads(await response.text())
-            return await response.json()
+            payload = loads(await response.text()) if loads is not None else await response.json()
+            if missing_code is not None and payload is None:
+                raise ValueError("unexpected null public response")
+            return payload

@@ -1,4 +1,4 @@
-"""One public Binance exchangeInfo owner for spot/futures rules and notices."""
+"""One public Binance exchangeInfo owner for spot/futures rules and futures notices."""
 import asyncio
 import logging
 import time
@@ -43,22 +43,29 @@ def parse_instrument(row: dict, *, futures: bool) -> InstrumentMeta:
 
 
 class BinanceExchangeInfo:
+    """Futures rules come from one bulk table; spot rules are read per symbol.
+
+    The spot table holds every Binance symbol (megabytes of JSON), while a
+    process trades only a few, so each symbol is requested on its own.
+    """
+
     def __init__(self, settings, http):
         self._urls = {
             MARKET_SPOT: settings.binance_rest_spot.rstrip('/') + '/api/v3/exchangeInfo',
             MARKET_PERP: settings.binance_rest_fut.rstrip('/') + '/fapi/v1/exchangeInfo',
         }
         self.http = http
-        # Raw responses are shared only while loading, never retained in memory.
-        self._responses = AsyncTTLCache(self._fetch, ttl_sec=0)
-        self._instruments = AsyncTTLCache(self._load_instruments, ttl_sec=BINANCE_INSTRUMENT_TTL_SEC)
+        # The futures response is shared only while loading, never retained in memory.
+        self._futures_response = AsyncTTLCache(self._fetch_futures, ttl_sec=0)
+        self._futures = AsyncTTLCache(self._load_futures, ttl_sec=BINANCE_INSTRUMENT_TTL_SEC)
+        self._spot = AsyncTTLCache(self._load_spot, ttl_sec=BINANCE_INSTRUMENT_TTL_SEC)
         self._closed = False
         # Only observed values are stored. A missing key is unknown, not False.
         self.states: dict[str, bool] = {}
-        self.observers = set()
         self.task = None
 
     def start(self):
+        """Poll futures notices for a process that shows them."""
         if self._closed:
             raise RuntimeError('Binance exchangeInfo is closed')
         if self.task is None:
@@ -70,34 +77,30 @@ class BinanceExchangeInfo:
             self.task.cancel()
         return asyncio.gather(
             *((self.task,) if self.task is not None else ()),
-            self._instruments.close(), self._responses.close(),
+            self._futures.close(), self._futures_response.close(), self._spot.close(),
             return_exceptions=True,
         )
 
     async def instrument(self, market: str, symbol: str, *, max_age: float | None = None) -> InstrumentMeta:
         if self._closed:
             raise RuntimeError('Binance exchangeInfo is closed')
-        if market not in self._urls:
-            raise ValueError(f'unsupported Binance market {market!r}')
-        if market == MARKET_PERP:
-            self.start()
         try:
-            instruments = await self._instruments.get(market, max_age=max_age)
+            if market == MARKET_SPOT:
+                value = await self._spot.get(symbol, max_age=max_age)
+            elif market == MARKET_PERP:
+                value = (await self._futures.get(MARKET_PERP, max_age=max_age)).get(symbol)
+            else:
+                raise ValueError(f'unsupported Binance market {market!r}')
         except aiohttp.ClientResponseError as exc:
             check_catalog_limit(exc)
             raise
-        value = instruments.get(symbol)
         if isinstance(value, InstrumentMeta):
             return value
         raise RuntimeError(value or f'symbol {symbol} not in binance exchangeInfo')
 
-    async def _fetch(self, market: str):
-        payload = await self.http.get_json(
-            exchange='binance', market=market,
-            weight=1 if market == MARKET_PERP else _SPOT_EXCHANGE_INFO_WEIGHT,
-            url=self._urls[market],
-        )
-        if market == MARKET_PERP:
+    async def _fetch_futures(self, market: str):
+        payload = await self.http.get_json(exchange='binance', market=market, weight=1, url=self._urls[market])
+        if self.task is not None:
             try:
                 self.update(payload)
             except ValueError:
@@ -105,17 +108,28 @@ class BinanceExchangeInfo:
                 log.warning('Invalid Binance position-control data; retaining previous notices', exc_info=True)
         return payload
 
-    async def _load_instruments(self, market: str):
-        payload = await self._responses.get(market)
-        # The poller may have published this same response while we awaited it.
-        if self._instruments.fresh(market, max_age=BINANCE_INSTRUMENT_TTL_SEC / 2):
-            return await self._instruments.get(market)
+    async def _load_futures(self, market: str):
+        payload = await self._futures_response.get(market)
         return self._parse_instruments(payload, market)
+
+    async def _load_spot(self, symbol: str) -> InstrumentMeta | None:
+        payload = await self.http.get_json(
+            exchange='binance', market=MARKET_SPOT, weight=_SPOT_EXCHANGE_INFO_WEIGHT,
+            url=self._urls[MARKET_SPOT], params={'symbol': symbol, 'showPermissionSets': 'false'},
+            missing_code=-1121,  # BAD_SYMBOL
+        )
+        if payload is None:
+            return None
+        # A per-row error is useful in a bulk table, but must not become a cached spot rule.
+        value = self._parse_instruments(payload, MARKET_SPOT).get(symbol)
+        if not isinstance(value, InstrumentMeta):
+            raise ValueError(value or 'Binance exchangeInfo omitted the requested symbol')
+        return value
 
     @staticmethod
     def _parse_instruments(payload, market: str) -> dict[str, InstrumentMeta | str]:
         rows = payload.get('symbols') if isinstance(payload, dict) else None
-        if not isinstance(rows, list) or not rows:
+        if not isinstance(rows, list):
             raise ValueError('invalid Binance exchangeInfo symbols')
         instruments = {}
         for row in rows:
@@ -129,6 +143,8 @@ class BinanceExchangeInfo:
                 instruments[symbol] = parse_instrument(row, futures=market == MARKET_PERP)
             except (KeyError, TypeError, ValueError, OverflowError, InvalidOperation) as exc:
                 instruments[symbol] = f'binance symbol {symbol} has invalid metadata: {exc}'
+        if not instruments:
+            raise ValueError('Binance exchangeInfo contains no identifiable symbols')
         return instruments
 
     def update(self, payload):
@@ -155,21 +171,20 @@ class BinanceExchangeInfo:
                 symbol = row['symbol']
                 updates[symbol] = updates.get(symbol, False) or side != 'NONE'
         # A missing filter is unknown, not evidence that a notice was lifted.
-        states = self.states | updates
-        if states != self.states:
-            self.states = states
-            for observer in tuple(self.observers):
-                observer()
+        self.states = self.states | updates
 
     async def _run(self):
         attempt = 0
+        refresh_age = BINANCE_INSTRUMENT_TTL_SEC / 2
         while True:
             delay = _POSITION_CONTROL_POLL_SEC
             started = time.monotonic()
             try:
-                payload = await self._responses.get(MARKET_PERP)
-                if not self._instruments.fresh(MARKET_PERP, max_age=BINANCE_INSTRUMENT_TTL_SEC / 2):
-                    self._instruments.put(MARKET_PERP, self._parse_instruments(payload, MARKET_PERP))
+                # Readers and the poller share one rule refresh, including the parse.
+                if self._futures.fresh(MARKET_PERP, max_age=refresh_age):
+                    await self._futures_response.get(MARKET_PERP)
+                else:
+                    await self._futures.get(MARKET_PERP, max_age=refresh_age)
                 attempt = 0
                 delay = max(0.0, _POSITION_CONTROL_POLL_SEC - (time.monotonic() - started))
             except asyncio.CancelledError:

@@ -35,7 +35,7 @@ from executor.adapters.rest import (
     http_request,
     venue_http_trace,
 )
-from executor.common.private_websocket import PrivateWebSocketConnect
+from executor.common.websocket import PrivateWebSocketConnect
 from executor.lighter import LIGHTER_VENUES
 from executor.observability import diagnostic_output
 

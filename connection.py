@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.serialization import (
 from executor.channel import Channel, signed_frame, verified_frame
 from executor.command import finish_cleanup
 from executor.common.private_file import open_private_file
-from executor.common.private_websocket import PrivateWebSocketConnect
+from executor.common.websocket import PrivateWebSocketConnect
 from executor.protocol import MAX_FRAME_BYTES, PROTOCOL_VERSION, GuardProtocolError
 
 log = logging.getLogger(__name__)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spreadex-executor"
-version = "0.1.0"
+version = "0.1.1"
 description = "Exchange execution, authorization and durable order reconciliation"
 requires-python = ">=3.12"
 license = "LicenseRef-PolyForm-Shield-1.0.0"

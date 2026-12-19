@@ -258,12 +258,14 @@ class OwnerControl:
             return await self.guard._place_portion(scope, orders, verify_opening_market=True)
         # Retiring an authority and reading/acknowledging recorded facts do not
         # grant new orders. They also work before an imported grant is approved.
+        # An acknowledgement with roles also reads venue positions, like a watch.
         recovery_validation = method == "validate_grant" and "authorizationHash" not in payload
-        if ("scope" in payload and not recovery_validation
-                and method not in {"seal_open", "seal_unadmitted_open", "finish_grant", "revoke_deal_grants", "confirm_journaled",
+        acknowledgement = method == "confirm_journaled" and "roles" not in payload
+        if ("scope" in payload and not recovery_validation and not acknowledgement
+                and method not in {"seal_open", "seal_unadmitted_open", "finish_grant", "revoke_deal_grants",
                                    "execution_facts", "recovery_state", "execution_fees"}):
             # Exits also need pricing, observation and automatic position reconciliation.
-            position_only = (method in {"instrument", "taker_fee", "watch_positions"}
+            position_only = (method in {"instrument", "taker_fee", "watch_positions", "confirm_journaled"}
                              or (method == "preflight" and payload.get("phase") == "close")
                              or (method == "refresh_positions" and payload.get("preserveOpen") is True))
             await self.approved(parse_scope(payload["scope"]), position_only=position_only)

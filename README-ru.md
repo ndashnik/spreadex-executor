@@ -132,11 +132,11 @@ Executor хранит биржевые ключи на вашем VPS и отп�
 в каталог с исходниками релиза и соберите образ.
 
 ```bash
-sudo docker build --pull --no-cache --platform linux/amd64 -t spreadex-executor:0.1.0 .
+sudo docker build --pull --no-cache --platform linux/amd64 -t spreadex-executor:0.1.1 .
 ```
 
 Сохраните в этом каталоге файл `engine.pub` из того же проверенного релиза
-на GitHub. Выполните `sudo bash manage.sh install spreadex-executor:0.1.0`.
+на GitHub. Выполните `sudo bash manage.sh install spreadex-executor:0.1.1`.
 Введите Owner ID из окна **Настроить свой сервер**, адрес WSS из релиза,
 IPv4-адрес вашего VPS и токен Telegram-бота. Затем привяжите бота,
 зарегистрируйте публичный ключ и активируйте сервер, как описано выше.

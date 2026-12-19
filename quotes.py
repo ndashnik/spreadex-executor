@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from websockets.asyncio.client import connect
 
 from executor import telemetry
+from executor.common.websocket import VENUE_TLS
 from executor.instruments import InstrumentCatalogs
 from executor.lighter import LIGHTER_VENUES, canonical_symbol
 from executor.models import LegKey
@@ -440,7 +441,7 @@ class QuoteFeed:
                 if not variable:
                     await self._maintain(group, None)
                     continue
-                async with connect(url, compression=None, max_size=65536, max_queue=16,
+                async with connect(url, ssl=VENUE_TLS, compression=None, max_size=65536, max_queue=16,
                                    ping_interval=10, ping_timeout=10, open_timeout=10) as socket:
                     self.sockets[group] = socket
                     requests, blocked, refresh = {}, set(), set()

@@ -4373,19 +4373,19 @@ class GuardStore:
         self, *, account_id: str, leg: LegKey, version: int, signed_qty: float, published: bool,
         source_time_ms: int | None = None,
     ) -> int | None:
-        """CAS a settled read; accepting it also invalidates older readers."""
+        """CAS a settled read; accepting it also invalidates older readers.
+
+        One statement: every attempt change moves the version under the row
+        lock, and the update waits for that lock, so no order slips between
+        the checks and the write.
+        """
         pool = await get_postgres_pool()
-        async with pool.acquire() as conn, conn.transaction():
-            await _lock_positions(conn, [(account_id, leg.position_key)])
-            if await conn.fetchval(
-                f"""select exists(select 1 from guard_execution_attempts
-                    where account_id=$1 and {_POSITION_KEY_SQL.format(leg="(request -> 'leg')")}=$2
-                      and state in ('dispatching','unknown'))""",
-                account_id, leg.position_key,
-            ):
-                return None
-            return await conn.fetchval(
-                """update guard_position_journal set
+        unresolved = f"""exists(select 1 from guard_execution_attempts
+            where account_id=$1 and {_POSITION_KEY_SQL.format(leg="(request -> 'leg')")}=$2
+              and state in ('dispatching','unknown'))"""
+        return await pool.fetchval(
+            f"""with confirmed as (
+                  update guard_position_journal set
                     version=version+1, confirmed=$4,
                     published_version=case when $5 then version else published_version end,
                     confirmed_time_ms=greatest(confirmed_time_ms, $6::bigint,
@@ -4398,9 +4398,19 @@ class GuardStore:
                     and ($5 or unpublished_since is null)
                     and ($6::bigint is null or $6 >= coalesce(greatest(confirmed_time_ms,
                         case when $5 then unpublished_time_ms end), $6))
-                  returning version""",
-                account_id, leg.position_key, int(version), Decimal(str(signed_qty)), published, source_time_ms,
-            )
+                    and not {unresolved}
+                  returning version
+                ), baseline as (
+                  -- The first venue read of a position creates its journal row.
+                  insert into guard_position_journal(account_id, position_key, version, confirmed, confirmed_time_ms)
+                  select $1, $2, 1, $4, $6
+                  where $3 = 0 and not exists(select from confirmed) and not {unresolved}
+                  on conflict do nothing
+                  returning version
+                )
+                select version from confirmed union all select version from baseline""",
+            account_id, leg.position_key, int(version), Decimal(str(signed_qty)), published, source_time_ms,
+        )
 
     async def has_live_deal(self, *, user_id: int, leg: LegKey) -> bool:
         """Whether a live deal of the user may still trade this leg.

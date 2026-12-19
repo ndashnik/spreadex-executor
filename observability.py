@@ -12,6 +12,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Mapping
@@ -355,29 +356,69 @@ def record_timing(stage: str, started: float, *, finished_at: float | None = Non
     _emit(stage, started, fields, finished_at=finished_at, error=error, force=force, failure_status=failure_status)
 
 
+def _sample_stalls(loop: asyncio.AbstractEventLoop, loop_thread: int, stop: threading.Event,
+                   stall_ms: float) -> None:
+    """While the loop leaves a ping unanswered, sample the loop thread's stack.
+
+    Sampling needs the GIL: a long C call shows up as its caller once it returns.
+    """
+    probe_sec = stall_ms / 2000
+    while not stop.is_set():
+        answered, asked = threading.Event(), time.monotonic()
+        try:
+            loop.call_soon_threadsafe(answered.set)
+        except RuntimeError:
+            return  # the loop has closed
+        stacks = Counter()
+        while not answered.wait(probe_sec) and not stop.is_set():
+            # No frame may outlive its sample: it would keep the stalled call's locals alive.
+            if stack := _stack(sys._current_frames().get(loop_thread)):
+                stacks[stack] += 1
+        unanswered_ms = (time.monotonic() - asked) * 1000
+        if stacks and unanswered_ms >= stall_ms:
+            log.warning("event loop stall unanswered_ms=%.0f samples=%d stacks=%s",
+                        unanswered_ms, stacks.total(), json.dumps(stacks.most_common(3)))
+        stop.wait(probe_sec)
+
+
+def _stack(frame, limit: int = 16) -> str:
+    """Innermost frames first, without reading source files."""
+    names = []
+    while frame is not None and len(names) < limit:
+        names.append(f"{frame.f_globals.get('__name__', '?')}.{frame.f_code.co_qualname}:{frame.f_lineno}")
+        frame = frame.f_back
+    return " < ".join(names)
+
+
 async def watch_event_loop(stall_ms: float = GC_PAUSE_LOG_MS) -> None:
     """Log event-loop stalls of at least ``stall_ms``, which every caller waited on.
 
     A probe wakes every half stall, so any stall of 1.5 × ``stall_ms`` is
     caught. `gc_ms` is the collector's share; `cpu_ms`, the loop thread's own
     CPU since the probe slept, is far below the stall when that thread did not
-    run: it waited for a CPU or a synchronous call blocked it. Host load or a
-    profile tells which.
+    run: it waited for a CPU or a synchronous call blocked it. A sampler
+    thread names the code that held the loop.
     """
     probe_sec = stall_ms / 2000
-    with measure_collection_pauses():
-        while True:
-            gc_before, cpu_before = collection_pause_ns(), time.thread_time()
-            due = time.perf_counter() + probe_sec
-            await asyncio.sleep(probe_sec)
-            resumed = time.perf_counter()
-            if (resumed - due) * 1000 >= stall_ms:
-                record_timing(
-                    "loop_lag", due, finished_at=resumed, force=True,
-                    gc_ms=round((collection_pause_ns() - gc_before) / 1e6, 3),
-                    cpu_ms=round((time.thread_time() - cpu_before) * 1000, 3),
-                    tasks=len(asyncio.all_tasks()),
-                )
+    stop = threading.Event()
+    threading.Thread(target=_sample_stalls, args=(asyncio.get_running_loop(), threading.get_ident(), stop, stall_ms),
+                     name="event-loop-stall-sampler", daemon=True).start()
+    try:
+        with measure_collection_pauses():
+            while True:
+                gc_before, cpu_before = collection_pause_ns(), time.thread_time()
+                due = time.perf_counter() + probe_sec
+                await asyncio.sleep(probe_sec)
+                resumed = time.perf_counter()
+                if (resumed - due) * 1000 >= stall_ms:
+                    record_timing(
+                        "loop_lag", due, finished_at=resumed, force=True,
+                        gc_ms=round((collection_pause_ns() - gc_before) / 1e6, 3),
+                        cpu_ms=round((time.thread_time() - cpu_before) * 1000, 3),
+                        tasks=len(asyncio.all_tasks()),
+                    )
+    finally:
+        stop.set()
 
 
 @contextmanager

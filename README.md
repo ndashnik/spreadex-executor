@@ -118,11 +118,11 @@ Install `docker.io` and `docker-compose-v2` on Ubuntu. From the release source
 directory on your VPS, run:
 
 ```bash
-sudo docker build --pull --no-cache --platform linux/amd64 -t spreadex-executor:0.1.0 .
+sudo docker build --pull --no-cache --platform linux/amd64 -t spreadex-executor:0.1.1 .
 ```
 
 Save `engine.pub` from the same trusted GitHub release in that directory and
-run `sudo bash manage.sh install spreadex-executor:0.1.0`. Enter the Owner ID from
+run `sudo bash manage.sh install spreadex-executor:0.1.1`. Enter the Owner ID from
 **Set up your own server**, the WSS address from the release, your VPS IPv4
 address and Telegram bot token. Link your bot, register the public key and
 activate the server as described above.

@@ -39,7 +39,7 @@ from uuid import uuid4
 from executor.adapters.rest import TransportError
 from executor.budget import VenueBudget
 from executor.capacity import add_qty, exact
-from executor.common.private_websocket import PrivateWebSocketConnect
+from executor.common.websocket import PrivateWebSocketConnect
 from executor.execution import (
     ExecutionFee,
     ExecutionResult,
