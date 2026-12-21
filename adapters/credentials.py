@@ -168,6 +168,16 @@ SPECS: dict[str, CredentialSpec] = {
         "bybit", _KEY_SECRET, ("spot", "perp"), margin_modes=("cross",),
     ),
     "gate": CredentialSpec("gate", _KEY_SECRET, ("spot", "perp")),
+    "grvt": CredentialSpec(
+        "grvt", (
+            CredentialField("apiKey", "Trading Account API key"),
+            CredentialField("subAccountId", "Trading Account ID", secret=False),
+            CredentialField("signerAddress", "API signer address", secret=False),
+            CredentialField("signerPrivateKey", "Trade-only API signer private key"),
+        ), ("perp",),
+        # Login identifies a Trading Account key but exposes no signer grants.
+        proves_withdrawal_isolation=False, self_hosted_credential_type=API_KEY,
+    ),
     # One field on purpose: the account address is derived from the key by the
     # venue itself (userRole answers which account approved this agent), so
     # asking for it would only add a way to bind the wrong account.
@@ -204,6 +214,7 @@ SPECS: dict[str, CredentialSpec] = {
         (*_KEY_SECRET, CredentialField("passphrase", "Passphrase")),
         ("spot", "perp"),
     ),
+    "kraken": CredentialSpec("kraken", _KEY_SECRET, ("perp",), margin_modes=("isolated",)),
     # Probed 2026-07-27: key rights gate writes only. A key without the
     # withdrawal right still reads withdraw asset info and the withdrawal
     # history, so no read-only answer separates the two.

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Awaitable
 from typing import Any
+from uuid import UUID
 
 from executor.adapters.credentials import API_KEY, SPECS, WEB_SESSION
-from executor.adapters.rest import BinanceAlphaRest, TransportError
+from executor.adapters.rest import BinanceAlphaRest, KrakenRest, TransportError
 from executor.execution import RejectClass
 from executor.observability import timed
 
@@ -561,6 +562,33 @@ async def verify_phemex(rest) -> dict:
         "markets": markets,
         "credentialType": API_KEY,
     }
+
+
+async def verify_kraken(rest: KrakenRest) -> dict:
+    try:
+        status, body = await _first_key_read(rest.signed("GET", "/api/auth/v1/api-keys/v3/check"))
+    except TransportError as exc:
+        if exc.reject_class is RejectClass.PERMISSION:
+            raise CredentialVerificationError("credential_check_failed") from exc
+        raise
+    if KrakenRest.refusal(status, body) is RejectClass.RATE_LIMIT:
+        raise CredentialVerificationUnavailable("key check rate limited", status_code=429, reuse_recent=True)
+    if status != 200 or not isinstance(body, dict) or body.get("error") or body.get("result") == "error":
+        raise CredentialVerificationError("credential_check_failed")
+    uid, rights = body.get("accountUid"), body.get("permissions")
+    if body.get("apiKey") != rest.api_key or not isinstance(uid, str) or not isinstance(rights, dict):
+        raise CredentialVerificationError("credential_check_failed")
+    try:
+        uid = str(UUID(uid))
+    except ValueError as exc:
+        raise CredentialVerificationError("credential_check_failed") from exc
+    if rights.get("transfer") == "FULL_ACCESS":
+        raise CredentialPolicyViolation("withdrawal_permission_enabled")
+    if rights.get("transfer") != "NO_ACCESS":
+        raise CredentialVerificationError("withdrawal_permission_unverified")
+    if rights.get("general") != "FULL_ACCESS":
+        raise CredentialPolicyViolation("trading_permission_missing")
+    return {"remoteAccountId": uid, "markets": ["perp"], "withdrawalDisabled": True}
 
 
 def approving_account(role: Any) -> str | None:

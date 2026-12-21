@@ -621,6 +621,9 @@ def prompt_credentials(exchange):
     if spec.self_hosted_credential_type == API_KEY:
         if exchange == "phemex":
             print("Use a Read & Trade key.", file=sys.stderr)
+        if exchange == "grvt":
+            print("Use a Trading Account key with View and Trade only. Use a dedicated API signer, "
+                  "never your main wallet. GRVT does not report the signer's full permissions.", file=sys.stderr)
         print("Disable withdrawals and transfers in your exchange settings. "
               "For some keys, the exchange API cannot verify withdrawal permissions.",
               file=sys.stderr)

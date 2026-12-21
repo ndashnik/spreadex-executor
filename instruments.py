@@ -6,7 +6,11 @@ import aiohttp
 
 from executor.adapters.rest import check_catalog_limit
 from executor.cache import AsyncTTLCache
-from executor.common.contracts import BINANCE_ALPHA_TOKEN_LIST_URL, GATE_DECIMAL_SIZE
+from executor.common.contracts import (
+    BINANCE_ALPHA_TOKEN_LIST_URL,
+    GATE_DECIMAL_SIZE,
+    KRAKEN_LINEAR_PERP_PREFIX,
+)
 from executor.lighter import canonical_symbol, index_market_rows
 from executor.market_budget import (
     LIGHTER_PUBLIC_BUDGETS,
@@ -29,7 +33,11 @@ _TTLS = {
     'kucoin': INSTRUMENT_TTL_SEC,
     'bybit': INSTRUMENT_TTL_SEC,
     'hyper': HYPER_INSTRUMENT_TTL_SEC,
+    'kraken': INSTRUMENT_TTL_SEC,
+    'grvt': INSTRUMENT_TTL_SEC,
 }
+# Venues whose public table serves only some markets.
+_MARKETS = {'mexc': (MARKET_SPOT,), 'kraken': (MARKET_PERP,), 'grvt': (MARKET_PERP,)}
 
 
 def _index(rows, market, field):
@@ -117,25 +125,37 @@ class InstrumentCatalogs:
             raise ValueError('Lighter has no supported market identities')
         return result
 
+    @staticmethod
+    def _resource(leg):
+        if leg.exchange == 'phemex':
+            return None  # One response contains both markets.
+        if leg.exchange == 'hyper':
+            book, separator, _ = leg.raw_symbol.partition(':')
+            return leg.market, book if leg.market == MARKET_PERP and separator else ''
+        return leg.market
+
+    def invalidate(self, leg):
+        self._tables[leg.exchange].invalidate(self._resource(leg))
+
+    def cached_row(self, leg):
+        rows = self._tables[leg.exchange].require_fresh(self._resource(leg))
+        return self._row(leg, rows)
+
     async def row(self, leg, *, max_age=None):
         if self._closed:
             raise RuntimeError('public instrument catalogs are closed')
-        if (leg.exchange not in self._tables or leg.market not in (MARKET_SPOT, MARKET_PERP)
-                or leg.exchange == 'mexc' and leg.market != MARKET_SPOT):
+        if leg.exchange not in self._tables or leg.market not in _MARKETS.get(leg.exchange, (MARKET_SPOT, MARKET_PERP)):
             raise ValueError(f'unsupported public instrument table {leg.exchange}/{leg.market}')
-        if leg.exchange == 'phemex':
-            resource = None  # One response contains both markets.
-        elif leg.exchange == 'hyper':
-            book, separator, _ = leg.raw_symbol.partition(':')
-            resource = (leg.market, book if leg.market == MARKET_PERP and separator else '')
-        else:
-            resource = leg.market
         try:
-            rows = await self._tables[leg.exchange].get(resource, max_age=max_age)
+            rows = await self._tables[leg.exchange].get(self._resource(leg), max_age=max_age)
         except (aiohttp.ClientError, TimeoutError) as exc:
             if isinstance(exc, aiohttp.ClientResponseError):
                 check_catalog_limit(exc)
             raise RuntimeError(f'public instrument table unavailable: {leg.exchange}/{leg.market}') from exc
+        return self._row(leg, rows)
+
+    @staticmethod
+    def _row(leg, rows):
         row = rows.get((leg.market, leg.raw_symbol))
         if not isinstance(row, dict):
             raise RuntimeError(row or f'{leg.id} is absent from the public instrument table')
@@ -213,6 +233,18 @@ class InstrumentCatalogs:
                 '/api/v1/contracts/active' if futures else '/api/v2/symbols')
             rows = payload.get('data') if isinstance(payload, dict) and str(payload.get('code')) == '200000' else None
             return _index(rows, market, 'symbol')
+        if exchange == 'grvt':
+            payload = await self.http.post_json(
+                exchange=exchange, market=market, weight=1, budget=self._budget(exchange, market),
+                url=settings.grvt.market_api + '/all_instruments', body={},
+            )
+            return _index(payload.get('result') if isinstance(payload, dict) else None, market, 'instrument')
+        if exchange == 'kraken':
+            payload = await self._get(exchange, market, settings.kraken_rest, '/derivatives/api/v3/instruments')
+            rows = payload.get('instruments') if isinstance(payload, dict) and payload.get('result') == 'success' else None
+            return _index([row for row in rows if isinstance(row, dict) and row.get('type') == 'flexible_futures'
+                           and str(row.get('symbol')).startswith(KRAKEN_LINEAR_PERP_PREFIX) and row.get('quote') == 'USD']
+                          if isinstance(rows, list) else None, market, 'symbol')
         if exchange == 'bybit':
             return await self._load_bybit(market)
         return await self._load_hyper(*market)

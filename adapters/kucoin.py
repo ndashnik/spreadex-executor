@@ -99,6 +99,7 @@ _CODES: dict[str, RejectClass] = {
                      "400010", "411100", "401000", "403000"), RejectClass.PERMISSION),
     # 200004/330008 live-recorded 2026-07-21
     **dict.fromkeys(("200004", "330008", "300003"), RejectClass.INSUFFICIENT_FUNDS),
+    "300005": RejectClass.POSITION_LIMIT,
     "300009": RejectClass.NO_POSITION,  # "No open positions to close." (live)
     "330011": RejectClass.POSITION_MODE,
     # 300011 "price cannot be higher than" (live)

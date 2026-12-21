@@ -198,11 +198,14 @@ class PublicHttpClient:
         headers: dict | None = None,
         missing_code: int | None = None,
         deal_pinned: Callable[[], bool] = lambda: False,
-        loads: Callable[[str], object] | None = None,
+        loads: Callable[[bytes], object] | None = None,
         budget: SnapshotBudget | None = None,
         on_request_started: Callable[[], None] | None = None,
     ):
-        """With missing_code, reserve None for HTTP 400 with that exact integer code."""
+        """Custom decoders receive the response bytes without a text round trip.
+
+        With missing_code, reserve None for HTTP 400 with that exact integer code.
+        """
         return await self._request_json(
             'GET', exchange=exchange, market=market, weight=weight, url=url,
             params=params, headers=headers, missing_code=missing_code,
@@ -223,7 +226,7 @@ class PublicHttpClient:
         params: dict | None = None, headers: dict | None = None, body: dict | None = None,
         missing_code: int | None = None,
         deal_pinned: Callable[[], bool] = lambda: False,
-        loads: Callable[[str], object] | None = None,
+        loads: Callable[[bytes], object] | None = None,
         budget: SnapshotBudget | None = None,
         on_request_started: Callable[[], None] | None = None,
     ):
@@ -252,7 +255,7 @@ class PublicHttpClient:
                 if type(code) is int and code == missing_code:
                     return None
             response.raise_for_status()
-            payload = loads(await response.text()) if loads is not None else await response.json()
+            payload = loads(await response.read()) if loads is not None else await response.json()
             if missing_code is not None and payload is None:
                 raise ValueError("unexpected null public response")
             return payload

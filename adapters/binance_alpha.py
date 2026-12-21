@@ -1157,6 +1157,7 @@ class BinanceAlphaAdapter:
         created_at_ms: int | None = None,
         exchange_order_id: str | None = None,
         known_fill: ExecutionResult | None = None,
+        reduce_only: bool = False,
     ) -> ExecutionResult:
         if exchange_order_id is not None or known_fill is not None:
             order_id = _order_id(exchange_order_id)
@@ -1178,7 +1179,7 @@ class BinanceAlphaAdapter:
         if side not in ("buy", "sell") or planned_price is None or type(created_at_ms) is not int or created_at_ms <= 0:
             return self._unknown(requested_qty, client_order_id, None, "Alpha recovery fingerprint is incomplete")
         qty_wire, price_wire, local_reject = prepare_order(
-            await self._meta_or_none(leg), side, requested_qty, planned_price, client_order_id, reduce_only=False,
+            await self._meta_or_none(leg), side, requested_qty, planned_price, client_order_id, reduce_only=reduce_only,
         )
         if local_reject is not None:
             return self._unknown(requested_qty, client_order_id, None, "Alpha fingerprint cannot be rebuilt")

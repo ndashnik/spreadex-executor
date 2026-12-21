@@ -19,7 +19,9 @@ from executor.adapters.bybit import BybitAdapter
 from executor.adapters.credentials import SPECS, CredentialSpec, TradingCredentials
 from executor.adapters.egress import EgressLink
 from executor.adapters.gate import GateAdapter
+from executor.adapters.grvt import GrvtAdapter
 from executor.adapters.hyperliquid import HyperliquidAdapter
+from executor.adapters.kraken import KrakenAdapter
 from executor.adapters.kucoin import KucoinAdapter
 from executor.adapters.lighter import LighterAdapter
 from executor.adapters.mexc import MexcAdapter
@@ -94,7 +96,9 @@ ADAPTER_FACTORIES: dict[str, AdapterFactory] = {
     "bitget": _routed(BitgetAdapter),
     "bybit": _routed(BybitAdapter),
     "gate": _routed(GateAdapter),
+    "grvt": _routed(GrvtAdapter),
     "hyper": _routed(HyperliquidAdapter),
+    "kraken": _routed(KrakenAdapter),
     "kucoin": _routed(KucoinAdapter),
     **dict.fromkeys(LIGHTER_VENUES, _routed(LighterAdapter)),
     "mexc": _build_mexc,

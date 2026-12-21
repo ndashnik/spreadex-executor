@@ -36,13 +36,16 @@ from functools import partial, wraps
 from itertools import count
 from uuid import uuid4
 
+from executor.adapters.dispatch import dispatch_details
 from executor.adapters.rest import TransportError
 from executor.budget import VenueBudget
 from executor.capacity import add_qty, exact
 from executor.common.websocket import PrivateWebSocketConnect
 from executor.execution import (
+    OPEN_INTEREST_LIMIT,
     ExecutionFee,
     ExecutionResult,
+    ExecutionStatus,
     PositionSnapshot,
     RejectClass,
     preserve_execution_evidence,
@@ -88,6 +91,8 @@ class _Order:
     needs_read: bool = False
     exchange_id: str | None = None
     contract_multiplier: float | None = None
+    dispatch: dict | None = None  # Public order identity shared with the independent socket reader.
+    unbound_trades: list[tuple[str, dict]] | None = None
     trades: dict = field(default_factory=dict)
     trade_qty: Fraction = Fraction(0)
     trade_value: Fraction = Fraction(0)
@@ -117,6 +122,41 @@ class _Order:
             return False
         return True
 
+    def merge_result(self, current: ExecutionResult) -> ExecutionResult:
+        """Combine two reports bound to this order, whichever arrived first."""
+        previous = self.result
+        if previous is None:
+            return current
+        same_client = previous.client_order_id == current.client_order_id == self.client_id
+        if self.needs_read:
+            # A bad frame cannot erase an earlier fill for this order. Keep
+            # that lower bound even if placement omitted the exchange ID.
+            if (same_client and previous.filled and previous.exchange_order_id is not None
+                    and current.exchange_order_id in (None, previous.exchange_order_id)):
+                return preserve_execution_evidence(previous, current)
+            return current
+        # A terminal quantity can arrive without its average price. A delayed
+        # cumulative update can supply that price only for the exact same fill.
+        if (current.unknown and current.filled and current.avg_price is not None and previous.avg_price is None
+                and self.terminal_qty == previous.filled_qty == current.filled_qty
+                and same_client and self.exchange_id is not None
+                and previous.exchange_order_id == self.exchange_id == current.exchange_order_id
+                and not current.ambiguous_order_id and current.reject_reason is None):
+            current = replace(current, unknown=False)
+        if (not previous.unknown and not current.unknown and not previous.filled and not current.filled
+                and same_client):
+            # An ordinary zero supplies no reason. Keep the specific refusal
+            # and the exchange ID even if they came from different sources.
+            if (previous.reject_class is not None and current.reject_class is not None
+                    and (previous.reject_class, previous.reject_reason) != (current.reject_class, current.reject_reason)):
+                self.needs_read = True
+                return replace(current, exchange_order_id=self.exchange_id, unknown=True,
+                               reject_class=None, reject_reason="conflicting private order evidence")
+            if previous.reject_class is not None and current.reject_class is None:
+                current = previous
+            return replace(current, exchange_order_id=self.exchange_id)
+        return preserve_execution_evidence(previous, current)
+
 
 @dataclass(eq=False)
 class _Position:
@@ -141,6 +181,9 @@ class _Position:
     settlements: dict[tuple[str, str, str], int] | None = None
     frame_trade: tuple[str, int] | None = None
     balance_fill: tuple[float, float | None] | None = None  # gross credit and its separate fee, for this frame
+    entry_order: tuple[str, str, str] | None = None  # authorization, side, wire client ID
+    entry_fill: tuple[str, float] | None = None  # exchange order ID and cumulative quantity
+    entry_cap: tuple[str, float] | None = None   # same pair from an open-interest cancellation
 
 
 _ReadToken = tuple[int, _Position | None, int, int, PositionSnapshot | None]
@@ -312,7 +355,57 @@ class PrivateFeed:
                 raise ValueError("private order exchange identity changed")
             order.exchange_id = oid
             self.order_ids[(market, symbol, oid)] = cid
+            if order.unbound_trades:
+                # Only a verified order can establish which early trades belong to it.
+                trades, order.unbound_trades = order.unbound_trades, None
+                with self.order_event(order, "early trades"):
+                    for trade_oid, trade in trades:
+                        if trade_oid == oid:
+                            self.update_trade(order, **trade)
         return order
+
+    def record_entry(self, leg: LegKey, authorization_id: str, side: str, result: ExecutionResult) -> None:
+        """Match cancellation and execution evidence in either order, even after order eviction."""
+        position = self.positions.get(self.key(leg))
+        if position is None:
+            return
+        if (not authorization_id or not result.client_order_id or result.ambiguous_order_id
+                or result.status not in (ExecutionStatus.UNKNOWN, ExecutionStatus.PARTIAL)):
+            position.entry_order = position.entry_fill = position.entry_cap = None
+            return
+
+        wire_id = self._order_key(result.client_order_id)
+        key = authorization_id, side, wire_id
+        if position.entry_order != key:
+            position.entry_order = key
+            position.entry_cap = None
+        position.entry_fill = ((result.exchange_order_id, result.filled_qty)
+                               if result.exchange_order_id and result.filled else None)
+        if result.reject_reason == OPEN_INTEREST_LIMIT and position.entry_fill:
+            position.entry_cap = position.entry_fill
+            return
+        # The stream can also win the race with the placement reply.
+        order = self.orders.get(wire_id)
+        if (order is not None and order.leg == leg and not order.needs_read and order.result is not None
+                and order.result.reject_reason == OPEN_INTEREST_LIMIT):
+            self.note_entry_limit(leg, order.side, wire_id, order.exchange_id, order.terminal_qty)
+
+    def note_entry_limit(self, leg, side, wire_id, exchange_id, filled) -> None:
+        position = self.positions.get(self.key(leg))
+        if position is None or not position.entry_order or position.entry_order[1:] != (side, wire_id):
+            return
+        if not exchange_id or not filled:
+            return
+        # A lost POST may leave us with only the client ID. The event alone never proves a fill.
+        cap = exchange_id, filled
+        if position.entry_fill is None or position.entry_fill == cap:
+            position.entry_cap = cap
+
+    def entry_limited(self, leg: LegKey, authorization_id: str | None) -> bool:
+        position = self.positions.get(self.key(leg))
+        return (position is not None and position.entry_order is not None
+                and position.entry_order[0] == authorization_id
+                and position.entry_fill is not None and position.entry_fill == position.entry_cap)
 
     def bind_order_id(self, order: _Order, exchange_id: str | None) -> None:
         """An ID clash rules out the stream, never an addressed venue read."""
@@ -322,6 +415,22 @@ class PrivateFeed:
             self.find_order(order.leg.market, order.leg.raw_symbol, order.client_id, exchange_id)
         except ValueError:
             order.needs_read = True
+
+    def merge_order_response(self, order: _Order, result: ExecutionResult) -> ExecutionResult:
+        """Check a placement or recovery reply against events received during the request."""
+        if order.needs_read:
+            return order.merge_result(result)
+        if result.exchange_order_id is not None:
+            self.bind_order_id(order, result.exchange_order_id)
+            if order.needs_read or not order.accept_quantity(result.filled_qty, terminal=not result.unknown):
+                return order.merge_result(replace(
+                    result, unknown=True, reject_class=None, reject_reason="conflicting private order evidence"))
+        observed = order.result
+        if result.unknown and observed is not None and not observed.unknown:
+            order.result = preserve_execution_evidence(result, observed)
+        else:
+            order.result = order.merge_result(result)
+        return order.result
 
     def update_order(self, order, *, filled, price, terminal, fees=(), stamp=None, allows_overfill=False,
                      reject_class=None, reject_reason=None, needs_fill_time=False, position_trade=None):
@@ -339,16 +448,21 @@ class PrivateFeed:
         fees = tuple(ExecutionFee(fee.coin.strip().upper(), fee.amount) for fee in fees)
         if any(not fee.coin or not math.isfinite(fee.amount) or fee.amount < 0 for fee in fees):
             raise ValueError("invalid private execution commission")
-        if not order.accept_quantity(filled, terminal=terminal):
-            self.notify()
-            return
+        order.accept_quantity(filled, terminal=terminal)
+        if order.needs_read:
+            if previous is None or filled <= previous.filled_qty or order.exchange_id is None:
+                self.notify()
+                return
+            # Conflicting frames prove a lower bound, never a final result.
+            terminal = False
         private_terminal = terminal
         if terminal:
             order.terminal_qty = filled
         if previous is not None and not previous.unknown and filled == previous.filled_qty:
             terminal = True
             price = previous.avg_price
-            reject_class, reject_reason = previous.reject_class, previous.reject_reason
+            if not private_terminal:
+                reject_class, reject_reason = previous.reject_class, previous.reject_reason
         if price is None and previous is not None and filled == previous.filled_qty:
             price = previous.avg_price
         if stamp is None and previous is not None and filled == previous.filled_qty:
@@ -359,7 +473,7 @@ class PrivateFeed:
             reject_class=reject_class, reject_reason=reject_reason,
             needs_fill_time=stamp is None and (needs_fill_time or (previous is not None and previous.needs_fill_time)),
             unknown=not terminal or (filled > 0 and price is None))
-        order.result = preserve_execution_evidence(previous, result)
+        order.result = order.merge_result(result)
         if (private_terminal and position_trade is not None and order.position_scope is not None
                 and filled and not order.result.unknown):
             mode, trade_id = position_trade
@@ -390,8 +504,15 @@ class PrivateFeed:
             log.warning("private order row unreadable exchange=%s channel=%s type=%s tracked=%s at=%s",
                         self.adapter.exchange, channel, type(exc).__name__, order is not None, _parse_location(exc))
 
-    def update_trade(self, order, *, identity, qty, price, fees, stamp):
+    def update_trade(self, order, *, identity, qty, price, fees, stamp, require_order_id=None):
         if order is None:
+            return
+        if require_order_id is not None and order.exchange_id != require_order_id:
+            if order.exchange_id is None:
+                if order.unbound_trades is None:
+                    order.unbound_trades = []
+                order.unbound_trades.append((require_order_id, dict(
+                    identity=identity, qty=qty, price=price, fees=fees, stamp=stamp)))
             return
         if not identity or not math.isfinite(qty) or qty <= 0 or not math.isfinite(price) or price <= 0:
             raise ValueError("invalid private trade")
@@ -414,9 +535,6 @@ class PrivateFeed:
             return
         quantity = float(order.trade_qty + (exact(qty) if previous is None else 0))
         current = order.result
-        if not order.accept_quantity(quantity):
-            self.notify()
-            return
         order.trades[identity] = value
         if previous is None:
             order.trade_qty += exact(qty)
@@ -870,7 +988,8 @@ class PrivateFeed:
             position.check.cancel()
         renewed = self.positions[self.key(position.leg)] = _Position(
             position.leg, position.owners, position.idle_until, revision=next(self._position_revisions),
-            refusal=position.refusal)
+            refusal=position.refusal, entry_order=position.entry_order,
+            entry_fill=position.entry_fill, entry_cap=position.entry_cap)
         return renewed
 
     def _confirm(self, position: _Position, value: PositionSnapshot, as_of: int | None):
@@ -1192,17 +1311,23 @@ class PrivateFeed:
         await self._close_protocol()
 
 
-def tracked_private_order(adapter, leg, client_id, exchange_order_id=None):
-    """Find compatible stream evidence for an addressed order lookup."""
+def tracked_private_order(adapter, leg, client_id, exchange_order_id=None, *, side=None):
+    """Match the order identity. A stream requiring a read cannot settle it alone."""
     for feed in adapter.__dict__.get("_private_feeds", {}).values():
         try:
-            order = feed.find_order(leg.market, leg.raw_symbol, client_id, exchange_order_id)
+            order = feed.find_order(leg.market, leg.raw_symbol, client_id)
+            if order is None or order.leg != leg or side not in (None, order.side):
+                continue
+            if order.dispatch is not None and order.dispatch != dispatch_details():
+                continue
+            # Only a matching attempt may bind a previously unseen venue ID.
+            if exchange_order_id is not None and order.exchange_id != str(exchange_order_id):
+                feed.find_order(leg.market, leg.raw_symbol, client_id, exchange_order_id)
         except ValueError:
             # A stream identity conflict cannot supply evidence for this order.
             # Keep the caller's identity for the addressed REST lookup.
             continue
-        if order is not None and order.leg == leg and not order.needs_read:
-            return feed, order
+        return feed, order
     return None, None
 
 
@@ -1214,8 +1339,8 @@ def cached_order_result(adapter, leg, requested, client_id, exchange_order_id=No
     if read is not None:
         result = read(leg, requested, client_id, exchange_order_id=exchange_order_id, **fingerprint)
         return result if result is not None and not result.unknown else None
-    _, order = tracked_private_order(adapter, leg, client_id, exchange_order_id)
-    if order is not None and order.result is not None and not order.result.unknown:
+    _, order = tracked_private_order(adapter, leg, client_id, exchange_order_id, side=fingerprint.get("side"))
+    if order is not None and not order.needs_read and order.result is not None and not order.result.unknown:
         return replace(order.result, requested_qty=requested)
     return None
 
@@ -1244,21 +1369,27 @@ def placement_feed(adapter) -> PrivateFeed | None:
     return context[0] if context is not None and context[0].adapter is adapter else None
 
 
-def bind_private_contract_multiplier(adapter, multiplier: float) -> None:
+def placement_order(adapter) -> _Order | None:
+    """The same record the account reader sees before the first venue reply."""
     context = _order_context.get()
-    if context is not None and context[0].adapter is adapter:
-        context[1].contract_multiplier = multiplier
+    return context[1] if context is not None and context[0].adapter is adapter else None
+
+
+def bind_private_contract_multiplier(adapter, multiplier: float) -> None:
+    if order := placement_order(adapter):
+        order.contract_multiplier = multiplier
 
 
 def bind_private_terminal_qty(adapter, filled: float) -> None:
-    context = _order_context.get()
-    if context is not None and context[0].adapter is adapter:
-        order = context[1]
-        if order.accept_quantity(filled, terminal=True):
-            order.terminal_qty = filled
+    if order := placement_order(adapter):
+        if not order.accept_quantity(filled, terminal=True):
+            # This adapter explicitly binds an authoritative placement size.
+            # A contradictory frame cannot supply its price, fees or quantity.
+            order.result = None
+        order.terminal_qty = filled
 
 
-async def private_order_result(adapter, leg, requested, client_id, exchange_id=None):
+async def private_order_result(adapter, leg, requested, client_id, exchange_id=None, **fingerprint):
     """Wait on the account reader; an expired/disconnected wait needs recovery.
 
     Recovery never resends a financial action. Its addressed venue lookup is
@@ -1266,7 +1397,7 @@ async def private_order_result(adapter, leg, requested, client_id, exchange_id=N
     """
     context = _order_context.get()
     if context is None or context[0].adapter is not adapter:
-        return cached_order_result(adapter, leg, requested, client_id, exchange_id)
+        return cached_order_result(adapter, leg, requested, client_id, exchange_id, **fingerprint)
     feed, order = context
     if leg != order.leg or client_id != order.client_id:
         raise ValueError("private order waiter identity changed")
@@ -1301,21 +1432,7 @@ def track_private_orders(adapter):
                 settings = feed.protocol.settings
                 await feed.wait_order(order, fill_time=result.needs_fill_time,
                                       timeout=min(settings.private_fill_time_sec, settings.private_order_timeout_sec))
-            # A bad stream row may already have led the adapter to a
-            # conclusive GET. Do not reopen that result or re-use the row.
-            if order.needs_read:
-                return result
-            if result.exchange_order_id is not None:
-                feed.bind_order_id(order, result.exchange_order_id)
-                if order.needs_read or not order.accept_quantity(result.filled_qty, terminal=not result.unknown):
-                    return replace(result, unknown=True, reject_class=None, reject_reason="conflicting private order evidence")
-            if order.result is not None:
-                if not order.result.unknown and result.unknown:
-                    result = preserve_execution_evidence(result, order.result)
-                else:
-                    result = preserve_execution_evidence(order.result, result)
-            order.result = result
-            return result
+            return feed.merge_order_response(order, result)
 
     tracked._private_order_tracker = True
     adapter.place_order = tracked

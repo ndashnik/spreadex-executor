@@ -11,14 +11,15 @@ owns minimum-notional exemptions; closing intent alone does not waive a minimum.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from fractions import Fraction
 from typing import Any
 
-from executor.adapters.rest import TransportError
+from executor.adapters.rest import NotSentError, TransportError
 from executor.capacity import add_qty
 from executor.execution import (
+    ENTRY_GRID_CHANGED,
     ExecutionResult,
     InstrumentMeta,
     RejectClass,
@@ -282,9 +283,8 @@ def minimum_order_qty(
 ) -> float:
     """Smallest on-grid quantity accepted at this exact limit price.
 
-    A venue that exempts only full closes requires the confirmed live position,
-    not an instruction's remaining target. An off-grid position cannot prove
-    that a rounded order closes it completely.
+    A full-close waiver needs the live position and an exact encoding on
+    the venue's closing grid. A rounded order cannot prove a full close.
     """
     if meta is None:
         return 0.0
@@ -292,8 +292,7 @@ def minimum_order_qty(
     snapped_price = snap(limit_price, order_price_tick(meta, limit_price), price_mode)
     step = Decimal(str(meta.qty_step))
     lot_minimum = max(step, Decimal(str(meta.min_qty)))
-    lot_minimum = (lot_minimum / step).to_integral_value(rounding=ROUND_CEILING) * step
-    floor = lot_minimum
+    floor = (lot_minimum / step).to_integral_value(rounding=ROUND_CEILING) * step
     exempt = reduce_only and meta.min_notional_reduce_only == "exempt"
     quote_minimum = minimum_order_notional(meta, side)
     if not exempt and quote_minimum > 0 and snapped_price > 0.0:
@@ -302,16 +301,8 @@ def minimum_order_qty(
             (required / step).to_integral_value(rounding=ROUND_CEILING) * step
         )
         floor = max(floor, required)
-    if (
-        reduce_only
-        and meta.min_notional_reduce_only == "full_close"
-        and position_qty is not None
-        and math.isfinite(position_qty)
-        and position_qty > 0.0
-    ):
-        position = Decimal(str(position_qty))
-        if position >= lot_minimum and position % step == 0:
-            floor = min(floor, position)
+    if reduce_only and meta.allows_full_close_exemption(position_qty):
+        floor = min(floor, Decimal(str(position_qty)))
     return float(floor)
 
 
@@ -336,6 +327,23 @@ def inventory_dust(
     )
 
 
+def entry_validator(prepared: InstrumentMeta, read_cached: Callable[[], InstrumentMeta]) -> Callable[[], None]:
+    """Recheck local rules without I/O before Guard admits either leg."""
+    def validate():
+        try:
+            current = read_cached()
+        except TransportError as exc:
+            raise NotSentError(str(exc), reject_class=exc.reject_class or RejectClass.ROUTE_UNAVAILABLE) from exc
+        except RuntimeError as exc:
+            raise NotSentError(str(exc)) from exc
+        if current.quantity_grid() != prepared.quantity_grid():
+            raise NotSentError(ENTRY_GRID_CHANGED, reject_class=RejectClass.SIZE_INVALID)
+        if current != prepared:
+            raise NotSentError("instrument rules changed before submission", reject_class=RejectClass.QUOTE_CHANGED)
+
+    return validate
+
+
 def prepare_order(
     meta: InstrumentMeta | None,
     side: str,
@@ -345,14 +353,14 @@ def prepare_order(
     *,
     reduce_only: bool,
     position_qty: float | None = None,
+    exact_entry: bool = False,
 ) -> tuple[str, str, ExecutionResult | None]:
     """Round to venue grid and run local minimum checks.
 
-    Returns (qty_wire, price_wire, local_reject). A live adapter must never send
-an order without the venue grid: raw floats may violate the quantity or
-price step and make the two legs diverge. Metadata that could not be read
-through the account's route is not a venue verdict: nothing was sent, and
-the order waits like any other unreachable route.
+    Returns (qty_wire, price_wire, local_reject). With exact_entry the planner
+    owns both opening quantities. A changed lot must stop the pair before
+    either leg is sent. Reductions still use the venue's own closing rules.
+    Missing metadata keeps the order waiting for a usable route.
     """
     if meta is None:
         return "0", "0", ExecutionResult.rejected(
@@ -360,18 +368,20 @@ the order waits like any other unreachable route.
             "instrument metadata unavailable",
             client_order_id,
         )
-    snapped_qty = snap(qty, meta.qty_step, "floor")
+    full_close = reduce_only and qty == position_qty and meta.allows_full_close_exemption(qty)
+    qty_step = meta.position_step if full_close else meta.qty_step
+    snapped_qty = snap(qty, qty_step, "floor")
     price_mode = "floor" if side == "buy" else "ceil"
     price_tick = order_price_tick(meta, limit_price)
     snapped_price = snap(limit_price, price_tick, price_mode)
     if snapped_qty <= 0:
         return "0", to_wire(snapped_price, price_tick), ExecutionResult.rejected(
-            RejectClass.SIZE_LIMIT, f"qty {qty:.10g} below lot step {meta.qty_step:.10g}",
+            RejectClass.SIZE_LIMIT, f"qty {qty:.10g} below lot step {qty_step:.10g}",
             client_order_id)
     maximum_qty = maximum_order_qty(meta, side, limit_price)
     if snapped_qty > maximum_qty:
         return (
-            to_wire(snapped_qty, meta.qty_step),
+            to_wire(snapped_qty, qty_step),
             to_wire(snapped_price, price_tick),
             ExecutionResult.rejected(
                 RejectClass.SIZE_INVALID,
@@ -402,8 +412,11 @@ the order waits like any other unreachable route.
             )
         )
         return (
-            to_wire(snapped_qty, meta.qty_step),
+            to_wire(snapped_qty, qty_step),
             to_wire(snapped_price, price_tick),
             ExecutionResult.rejected(RejectClass.SIZE_LIMIT, reason, client_order_id),
         )
-    return to_wire(snapped_qty, meta.qty_step), to_wire(snapped_price, price_tick), None
+    # A paired preflight can still refuse both legs if the lot changed after planning.
+    if exact_entry and not reduce_only and snapped_qty != qty:
+        return "0", "0", ExecutionResult.rejected(RejectClass.SIZE_INVALID, ENTRY_GRID_CHANGED, client_order_id)
+    return to_wire(snapped_qty, qty_step), to_wire(snapped_price, price_tick), None

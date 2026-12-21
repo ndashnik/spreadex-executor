@@ -25,9 +25,9 @@ from executor.public_http import PublicHttpClient
 from executor.quote_protocols import (
     BINANCE_STREAMS,
     ENDPOINTS,
-    confirmation,
     confirmed_prices,
     decode,
+    fetch_confirmation,
     message_symbol,
     prices,
     refused,
@@ -185,24 +185,22 @@ class QuoteFeed:
         previous = self.quotes.get(leg)
         if previous is not None and (time.monotonic() - previous.received) * 1000 < self.max_age_ms / 2:
             return
-        request = confirmation(leg, self.settings, binding)
-        method, body = request.pop('method'), request.pop('body')
         started = time.monotonic()
         def request_started():
             nonlocal started
             started = time.monotonic()
-        common = dict(exchange=leg.exchange, market=leg.market, on_request_started=request_started)
         async with asyncio.timeout(self.max_age_ms / 1000):
-            if method == 'POST':
-                request.pop('params')
-                payload = await self.http.post_json(**common, **request, body=body)
-            else:
-                payload = await self.http.get_json(**common, **request)
+            payload = await fetch_confirmation(self.http, leg, self.settings, binding,
+                                               on_request_started=request_started)
         # A live update, retirement or reconnect wins over this in-flight read.
         if self.quotes.get(leg) is not previous or leg not in self.legs or leg in blocked:
             return
         if leg.exchange in LIGHTER_VENUES and self.bindings.get(leg) != binding:
             return
+        # A refused REST-only ticker (e.g. a post-only market) revokes its
+        # previous quote immediately. A concurrent WS update already won above.
+        if ENDPOINTS[leg.exchange, leg.market][1] is None:
+            self.quotes.pop(leg, None)
         bid, ask, revision = confirmed_prices(leg, payload)
         bid, ask = float(bid), float(ask)
         if not all(math.isfinite(v) for v in (bid, ask)) or not 0 < bid <= ask:
@@ -306,7 +304,7 @@ class QuoteFeed:
                             # An old unsubscribe can still be pending after a relisting.
                             identifier = f'ticker:{binding}'
                         else:
-                            request['req_id' if group[0] == 'bybit' else 'id'] = sequence if group[0] == 'gate' else identifier
+                            request['req_id' if group[0] == 'bybit' else 'id'] = sequence if group[0] in ('gate', 'grvt') else identifier
                             for old, leg in tuple(requests.items()):
                                 if leg == ordered[0]:
                                     requests.pop(old)
@@ -433,12 +431,12 @@ class QuoteFeed:
 
     async def _run(self, group):
         variable, default = ENDPOINTS[group]
-        url = self.settings.lighter[group[0]].ws if group[0] in LIGHTER_VENUES else os.environ.get(variable, default)
-        if variable and (not isinstance(url, str) or not url.startswith("wss://")):
+        url = default(self.settings) if callable(default) else os.environ.get(variable, default)
+        if default is not None and (not isinstance(url, str) or not url.startswith("wss://")):
             raise ValueError("exchange quote transport requires TLS")
         while not self.closed:
             try:
-                if not variable:
+                if default is None:
                     await self._maintain(group, None)
                     continue
                 async with connect(url, ssl=VENUE_TLS, compression=None, max_size=65536, max_queue=16,

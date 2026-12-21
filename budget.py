@@ -19,6 +19,7 @@ from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from executor import grvt
 from executor.adapters.dispatch import placement_budget
 from executor.adapters.rest import HttpResult, NotSentError
 from executor.common.lighter import LIGHTER_DEPLOYMENTS
@@ -63,12 +64,35 @@ _RATE_LIMIT_CODES = {
     'kucoin': ('429000', '1015'),
     'mexc': ('429', '-1015', '510'),
     'okx': ('50011', '50061'),
+    'kraken': ('apiLimitExceeded',),
+    'grvt': (str(grvt.RATE_LIMIT),),
 }
 _ACCOUNT_REQUESTS_PER_SEC = int(os.environ.get('EXECUTION_GUARD_ACCOUNT_REQUESTS_PER_SEC', '20'))
 if _ACCOUNT_REQUESTS_PER_SEC < 1:
     raise ValueError('EXECUTION_GUARD_ACCOUNT_REQUESTS_PER_SEC must be positive')
 
 _MEXC_CONTRACT_ORDERS = ('account', 'contract:orders', 1, 1.1, 1)
+
+# Kraken Futures /derivatives costs against 500 per 10 s (futures-rate-limits).
+# The guide says "clients" and apiLimitExceeded names the calling IP, so the
+# budget is kept per IP. Charge the two unlisted key/market reads like
+# other private reads. History has its own account pool.
+KRAKEN_HISTORY_LIMIT = 100
+KRAKEN_HISTORY_PERIOD_SEC = 600
+_KRAKEN_COSTS = {
+    ('POST', 'sendorder'): 10,
+    ('POST', 'orders/status'): 1,
+    ('GET', 'accounts'): 2,
+    ('GET', 'fills'): 2,
+    ('GET', 'openorders'): 2,
+    ('GET', 'openpositions'): 2,
+    ('GET', '/api/auth/v1/api-keys/v3/check'): 2,
+    ('GET', 'trading/instruments'): 2,
+    ('GET', 'leveragepreferences'): 2,
+    ('PUT', 'leveragepreferences'): 10,
+    # The keep-warm ping: a public charts read outside the derivatives budget.
+    ('GET', '/api/charts/v1/'): 0,
+}
 
 # KuCoin VIP0 pools per 30 s: private ones per UID, Public per IP
 # (rate-limit-rule-classic).
@@ -220,6 +244,9 @@ def _request_limits(exchange: str, method: str, parts, params: dict, body,
             yield 'ip', 'ws:connect', 3, 1, 1
         elif exchange == 'hyper':
             yield 'ip', 'ws:connect', 30, 60, 1
+        elif exchange == 'grvt':
+            # A private connection subscribes once to order, fill and position.
+            yield 'owner', 'ws:subscriptions', 30, 60, 3
         elif exchange in _LIGHTER_POLICIES:
             yield 'ip', 'ws:connect', 255, 60, 1
         return
@@ -305,6 +332,24 @@ def _request_limits(exchange: str, method: str, parts, params: dict, body,
             'spot' if path.startswith('/spot/orders') else 'other')
         weight = 25 if path.endswith('/positions') else 2 if group == 'spot' and method == 'DELETE' else 1
         yield 'account', group, 100 if group == 'other' else 500, 60, weight, 0 if group == 'other' else 1
+    elif exchange == 'grvt':
+        # GRVT tier 1 limits are shared by every sub-account of the funding account.
+        if path == '/auth/api_key/login':
+            yield 'ip', 'verification', 25, 10, 1
+        elif path == '/full/v1/create_order':
+            yield 'owner', ('orders', data['order']['legs'][0]['instrument']), 260, 10, 1
+        elif path == '/full/v1/order':
+            yield 'owner', 'order', 50, 10, 1
+        else:
+            yield 'owner', 'other', 25, 10, 1
+    elif exchange == 'kraken':
+        if method == 'GET' and path in ('/api/history/v3/executions', '/api/history/v3/orders'):
+            yield 'account', 'history', KRAKEN_HISTORY_LIMIT, KRAKEN_HISTORY_PERIOD_SEC, 1
+            return
+        cost = _KRAKEN_COSTS.get((method, path.removeprefix('/derivatives/api/v3/')))
+        if cost is None or 'lastFillTime' in data:
+            raise NotSentError(f'kraken {method} {path} has no request policy')
+        yield 'ip', 'derivatives', 500, 10, cost, _KRAKEN_COSTS['POST', 'sendorder']
     elif exchange == 'mexc':
         # Spot and contract endpoint families have separate limits.
         contract = path.startswith('/api/v1/')
@@ -418,16 +463,19 @@ class VenueBudget:
         return VenueBudget.context('protect' if _WORK.get() == 'protect' else 'background')
 
     def bind_account(self, account_id: str, exchange: str, owner: str,
-                     *, tier: str, stake: int = 0) -> None:
-        """Attach a successfully verified Lighter account to its L1 allowance.
+                     *, tier: str | None = None, stake: int = 0) -> None:
+        """Attach a verified account to the owner's shared allowance.
 
         The verifier owns the proof. Refreshing it changes the owner's policy,
         never creates a new window or replenishes observed volume quota.
         """
-        if exchange not in _LIGHTER_POLICIES:
-            raise ValueError('owner-scoped policy is only defined for Lighter')
         if not isinstance(owner, str) or not owner.strip() or len(owner) > 128:
-            raise ValueError('invalid Lighter owner')
+            raise ValueError('invalid allowance owner')
+        if exchange == 'grvt':
+            self._account_owners[exchange, account_id] = owner.lower()
+            return
+        if exchange not in _LIGHTER_POLICIES:
+            raise ValueError('no owner-scoped policy for this exchange')
         if tier not in ('standard', 'plus', 'premium'):
             raise ValueError('invalid Lighter account tier')
         if type(stake) is not int or stake < 0:
@@ -686,17 +734,19 @@ class VenueBudget:
         if parts.scheme in ('ws', 'wss') and result.status != 418 and not lighter_firewall:
             if result.status == 429:
                 for scope, group, _, period, _ in self._limits(exchange, method, parts, {}, {}, profile):
-                    key = exchange, scope, egress_id, group
+                    key = exchange, scope, self._owner(account_id, exchange, egress_id, scope), group
                     wait = result.retry_after_sec if result.retry_after_sec is not None else period
                     self.defer(key, wait)
             return  # a refused handshake pauses connection attempts, never REST requests
-        code = body.get('code', body.get('retCode', body.get('label')))
+        code = body.get('code', body.get('retCode', body.get('label', body.get('error'))))
         if exchange == 'okx':
             rows = body.get('data')
             if isinstance(rows, list) and rows and isinstance(rows[0], dict):
                 if str(rows[0].get('sCode') or '0') != '0':
                     code = rows[0]['sCode']
         code = str(code)
+        if exchange == 'grvt' and result.status == 429 and code == str(grvt.MAX_OPEN_ORDERS_EXCEEDED):
+            return  # The account's open order count does not exhaust its owner's request budget.
         limited = result.status in (418, 429) or lighter_firewall or code in _RATE_LIMIT_CODES.get(exchange, ())
         bybit_ip = exchange == 'bybit' and result.status == 403 and (
             'access too frequent' in str(body).lower())
@@ -745,7 +795,7 @@ class Meter:
     exchange: str
     egress_id: str
 
-    def bind_owner(self, owner: str, *, tier: str, stake: int = 0) -> None:
+    def bind_owner(self, owner: str, *, tier: str | None = None, stake: int = 0) -> None:
         self.budget.bind_account(self.account_id, self.exchange, owner, tier=tier, stake=stake)
 
     def defer_owner_writes(self, owner: str, seconds: float) -> None:

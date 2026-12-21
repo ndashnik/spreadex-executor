@@ -5,6 +5,8 @@ import json
 import time
 
 from executor.common.contracts import BINANCE_ALPHA_DEPTH_URL
+from executor.grvt import decimal_field, event_ms
+from executor.grvt import subscribe as grvt_subscribe
 from executor.lighter import LIGHTER_VENUES, canonical_symbol
 from executor.market_budget import (
     LIGHTER_PUBLIC_BUDGETS,
@@ -27,6 +29,7 @@ ENDPOINTS = {
     ('okx', 'perp'): ('TRADING_OKX_WS', 'wss://ws.okx.com/ws/v5/public'),
     ('gate', 'spot'): ('TRADING_GATE_WS_SPOT', 'wss://api.gateio.ws/ws/v4/'),
     ('gate', 'perp'): ('TRADING_GATE_WS_FUT', 'wss://fx-ws.gateio.ws/v4/ws/usdt'),
+    ('grvt', 'perp'): ('', lambda settings: settings.grvt.market_ws),
     ('bitget', 'spot'): ('TRADING_BITGET_WS', 'wss://ws.bitget.com/v3/ws/public'),
     ('bitget', 'perp'): ('TRADING_BITGET_WS', 'wss://ws.bitget.com/v3/ws/public'),
     ('kucoin', 'spot'): ('TRADING_KUCOIN_WS_SPOT', 'wss://x-push-spot.kucoin.com'),
@@ -35,19 +38,22 @@ ENDPOINTS = {
     ('mexc', 'perp'): ('TRADING_MEXC_WS_FUT', 'wss://contract.mexc.com/edge'),
     **dict.fromkeys((('hyper', 'spot'), ('hyper', 'perp')),
                     ('TRADING_HYPER_WS', 'wss://api.hyperliquid.xyz/ws')),
-    **{(exchange, market): (f'TRADING_{exchange.upper()}_WS', venue.ws)
+    **{(exchange, market): ('', lambda settings, code=exchange: settings.lighter[code].ws)
        for exchange, venue in LIGHTER_VENUES.items() for market in venue.markets},
     # Phemex's per-symbol REST ticker includes complete BBO. Polling these small
     # replies avoids its all-market ticker and incremental depth subscriptions.
     ('phemex', 'spot'): ('', None),
     ('phemex', 'perp'): ('', None),
+    # Kraken's derivatives ticker stream publishes once a second, no faster
+    # than polling its per-symbol REST ticker, which carries the complete BBO.
+    ('kraken', 'perp'): ('', None),
 }
 
 # Conservative, shared IP shares for small confirmations, not per-account pools.
 CONFIRMATION_BUDGETS = {
     name: SnapshotBudget(f'{name}:quote-confirmation', rate, ((1, 1),))
     for name, rate in [('bybit', 60), ('okx', 10), ('gate', 10), ('bitget', 10),
-                       ('kucoin', 10), ('mexc', 5), ('hyper', 5), ('phemex', 5)]
+                       ('kucoin', 10), ('mexc', 5), ('hyper', 5), ('phemex', 5), ('kraken', 5), ('grvt', 10)]
 }
 CONFIRMATION_BUDGETS.update(LIGHTER_PUBLIC_BUDGETS)
 
@@ -56,6 +62,8 @@ def subscription(legs, *, subscribe=True, binding=None):
     leg = legs[0]
     exchange, market = leg.exchange, leg.market
     verb = 'subscribe' if subscribe else 'unsubscribe'
+    if exchange == 'grvt':
+        return grvt_subscribe('v1.mini.s', leg.raw_symbol + '@200', method=verb)
     if exchange in BINANCE_STREAMS:
         return dict(method=verb.upper(), params=[v.raw_symbol.lower() + '@bookTicker' for v in legs], id=1)
     if exchange == 'bybit':
@@ -110,6 +118,8 @@ def decode(group, raw):
 
 def message_symbol(group, message):
     exchange, market = group
+    if exchange == 'grvt' and message.get('stream') == 'v1.mini.s':
+        return message['selector'].removesuffix('@200')
     if exchange in BINANCE_STREAMS or group == ('mexc', 'spot'):
         return message.get('s')
     if exchange == 'bybit':
@@ -148,11 +158,23 @@ def refused(group, message):
             or group == ('mexc', 'spot') and message.get('code', 0) != 0)
 
 
+def _grvt_mini(leg, data):
+    # REST and WS publish the same ticker. Order updates at native precision.
+    if data['instrument'] != leg.raw_symbol or not event_ms(data):
+        raise ValueError('invalid GRVT quote')
+    return decimal_field(data, 'best_bid_price'), decimal_field(data, 'best_ask_price'), int(data['event_time'])
+
+
 def prices(leg, message, *, binding=None):
     """A complete BBO only; partial/depth deltas are never treated as snapshots."""
     exchange = leg.exchange
     if refused((exchange, leg.market), message):
         raise ValueError('quote subscription refused')
+    if exchange == 'grvt' and message.get('stream') == 'v1.mini.s':
+        if message['selector'] != leg.raw_symbol + '@200':
+            raise ValueError('GRVT quote instrument mismatch')
+        bid, ask, revision = _grvt_mini(leg, message['feed'])
+        return bid, ask, revision // 1_000_000, revision
     if (exchange in BINANCE_STREAMS or exchange == 'mexc' and leg.market == 'spot') and message.get('s') == leg.raw_symbol:
         return message['b'], message['a'], message.get('E'), int(message['u'])
     if exchange == 'bybit' and message.get('topic') == 'orderbook.1.' + leg.raw_symbol:
@@ -236,14 +258,30 @@ def confirmation(leg, settings, binding=None):
         url, params = settings.lighter[exchange].rest + '/api/v1/orderBookOrders', dict(market_id=binding, limit=1)
     elif exchange == 'phemex':
         url = settings.phemex_rest + ('/md/v3/ticker/24hr' if market == 'perp' else '/md/spot/ticker/24hr')
+    elif exchange == 'grvt':
+        url, params, method, body = settings.grvt.market_api + '/mini', None, 'POST', dict(instrument=leg.raw_symbol)
+    elif exchange == 'kraken':
+        url, params = settings.kraken_rest + '/derivatives/api/v3/tickers/' + leg.raw_symbol, None
     else:
         raise ValueError('independent quote confirmation is not supported')
     budget = SNAPSHOT_BUDGETS.get((exchange, market)) or CONFIRMATION_BUDGETS[exchange]
     return dict(url=url, params=params, budget=budget, weight=budget.weight(depth), method=method, body=body)
 
 
+async def fetch_confirmation(http, leg, settings, binding=None, *, on_request_started=None):
+    request = confirmation(leg, settings, binding)
+    method, body = request.pop('method'), request.pop('body')
+    request.update(exchange=leg.exchange, market=leg.market, on_request_started=on_request_started)
+    if method == 'POST':
+        request.pop('params')
+        return await http.post_json(**request, body=body)
+    return await http.get_json(**request)
+
+
 def confirmed_prices(leg, payload):
     exchange, market = leg.exchange, leg.market
+    if exchange == 'grvt':
+        return _grvt_mini(leg, payload['result'])
     if exchange in ('binance', 'aster'):
         return payload['bids'][0][0], payload['asks'][0][0], int(payload['lastUpdateId'])
     if exchange == 'binalpha':
@@ -290,4 +328,10 @@ def confirmed_prices(leg, payload):
         # Phemex spot Ep uses the same fixed 1e8 scale as private execution.
         return ((data['bidRp'], data['askRp'], None) if market == 'perp' else
                 (float(data['bidEp']) / 10**8, float(data['askEp']) / 10**8, None))
+    if exchange == 'kraken':
+        data = payload['ticker']
+        if (payload.get('result') != 'success' or data['symbol'] != leg.raw_symbol
+                or data['suspended'] is not False or data['postOnly'] is not False):
+            raise ValueError('quote confirmation refused')
+        return data['bid'], data['ask'], None
     raise ValueError('unsupported quote confirmation')

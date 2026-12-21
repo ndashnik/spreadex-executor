@@ -1,6 +1,7 @@
 """Shared reconnect timing and venue timestamp parsing, without book imports."""
 import random
 from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
 
 BACKOFF_STEPS_SEC: Sequence[float] = (1.0, 2.0, 5.0, 10.0, 20.0, 30.0)
 # One outage disconnects every leg at once, and a bare ladder would then retry
@@ -22,6 +23,26 @@ def venue_ms(value: object, *, units_per_ms: int = 1) -> int:
     else:
         return 0
     return number // units_per_ms if number > 0 else 0
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MILLISECOND = timedelta(milliseconds=1)
+
+
+def venue_iso_ms(value: object) -> int:
+    """An RFC 3339 venue timestamp (Kraken: nanoseconds, `Z`) as epoch ms, 0 when
+    absent, malformed or without a UTC offset. Integer arithmetic: float seconds
+    can turn .123 into 122 ms."""
+    if not isinstance(value, str):
+        return 0
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return 0
+    if moment.tzinfo is None:
+        return 0
+    number = (moment - _EPOCH) // _MILLISECOND
+    return number if number > 0 else 0
 
 
 def backoff_delay(attempt: int, *, ceiling_sec: float = BACKOFF_STEPS_SEC[-1]) -> float:

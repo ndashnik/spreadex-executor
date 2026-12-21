@@ -19,6 +19,7 @@ class AsyncTTLCache(Generic[K, V]):
         self._load_context = load_context
         self._values: dict[K, tuple[float, V]] = {}
         self._tasks: dict[K, asyncio.Task[V]] = {}
+        self._reload: set[K] = set()
         self._closed = False
 
     def fresh(self, key: K, *, max_age: float | None = None) -> bool:
@@ -26,12 +27,24 @@ class AsyncTTLCache(Generic[K, V]):
         age = self._ttl_sec if max_age is None else min(max_age, self._ttl_sec)
         return cached is not None and time.monotonic() - cached[0] < age
 
+    def require_fresh(self, key: K) -> V:
+        """Read synchronously without starting a load or accepting stale data."""
+        if self._closed or not self.fresh(key):
+            raise RuntimeError("cached value expired or unavailable")
+        return self._values[key][1]
+
     def put(self, key: K, value: V) -> None:
         """Publish a complete value, including data from an existing poll."""
         if self._closed:
             raise RuntimeError('cache is closed')
         if self._ttl_sec > 0:
             self._values[key] = (time.monotonic(), value)
+
+    def invalidate(self, key: K) -> None:
+        """Discard both the cached value and any response requested before this point."""
+        self._values.pop(key, None)
+        if key in self._tasks:
+            self._reload.add(key)
 
     def prune_expired(self) -> None:
         now = time.monotonic()
@@ -45,11 +58,16 @@ class AsyncTTLCache(Generic[K, V]):
         if self.fresh(key, max_age=max_age):
             return self._values[key][1]
         task = self._tasks.get(key)
-        if task is None:
+        if task is None or task.done():
             async def load():
-                value = await self._load(key)
-                self.put(key, value)
-                return value
+                # All readers share the replacement request even if several
+                # refusals invalidated the same in-flight response.
+                while True:
+                    self._reload.discard(key)
+                    value = await self._load(key)
+                    if key not in self._reload:
+                        self.put(key, value)
+                        return value
 
             # The owner retains this load after any waiter exits. Keep each
             # caller's deadline out of the shared task.
@@ -57,6 +75,7 @@ class AsyncTTLCache(Generic[K, V]):
 
             def finished(done):
                 if self._tasks.get(key) is done:
+                    self._reload.discard(key)
                     del self._tasks[key]
                 if not done.cancelled():
                     done.exception()

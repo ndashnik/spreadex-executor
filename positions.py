@@ -158,8 +158,7 @@ class PositionReader:
         return value
 
     async def feed_time(self, account_id: str, leg: LegKey, snapshot: PositionSnapshot) -> int | None:
-        """The feed's own time for the quantity ``snapshot``, a GET of this
-        reader, showed, while the feed still holds what that GET confirmed.
+        """The feed's time for a snapshot while its revision and quantity still match.
 
         Where REST time runs on another clock the GET carries none: the frames
         that showed the same quantity date it.
@@ -251,7 +250,7 @@ class PositionReader:
 
     async def qty_step(self, account_id: str, leg: LegKey) -> float:
         async with self._lease(account_id) as adapter:
-            return float((await adapter.instrument(leg)).qty_step)
+            return (await adapter.instrument(leg)).position_step
 
     async def published_fills(self, account_id: str, leg: LegKey, orders, *,
                               accept: Callable[[PositionSnapshot], bool],

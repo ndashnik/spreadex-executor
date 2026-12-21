@@ -13,6 +13,8 @@ from urllib.parse import urlencode
 
 from executor.adapters.bybit import bybit_liquidation_price
 from executor.adapters.credentials import MARGIN_MODES
+from executor.adapters.grvt import position as grvt_position
+from executor.adapters.grvt import wire_client_id as grvt_client_id
 from executor.adapters.hyperliquid import _cloid, order_execution, spot_balance
 from executor.adapters.kucoin import MARGIN_MODES as KUCOIN_MARGIN_MODES
 from executor.adapters.kucoin import log_futures_short_fill
@@ -23,11 +25,15 @@ from executor.adapters.rest import NotSentError, TransportError
 from executor.capacity import add_qty, exact, scale_qty
 from executor.common.contracts import GATE_DECIMAL_SIZE
 from executor.execution import (
+    OPEN_INTEREST_LIMIT,
     ExecutionFee,
+    ExecutionResult,
     PositionSnapshot,
     RejectClass,
     parse_liquidation_price,
 )
+from executor.grvt import StreamSequence, decimal_field, event_ms
+from executor.grvt import subscribe as grvt_subscribe
 from executor.lighter import LIGHTER_VENUES
 from executor.models import MARKET_PERP, MARKET_SPOT, LegKey
 from executor.position_diagnostics import (
@@ -286,7 +292,10 @@ class OkxStream(Stream):
                 order = self.order(feed, market, row["instId"], row.get("clOrdId"), row.get("ordId"), row.get("side"))
                 if order is None:
                     continue
-                result = await self.adapter._row_result(order.leg, order.requested, order.client_id, row, order.exchange_id)
+                result = self.adapter._row_result(
+                    order.leg, order.requested, order.client_id, row, order.exchange_id,
+                    multiplier=order.contract_multiplier,
+                )
                 trade_id = self.trade_id(row.get("tradeId"))
                 if market == MARKET_PERP and row.get("tradeId"):
                     # Links a fill to the position frame that shows it.
@@ -1125,6 +1134,76 @@ class PhemexStream(Stream):
                           stamp, liquidation_price=row.get("liquidationPriceRp"))
 
 
+class GrvtStream(Stream):
+    wire_client_id = staticmethod(grvt_client_id)
+
+    @property
+    def subscription_valid(self):
+        rest = self.adapter.rest
+        return rest.session_valid and self.handshake_headers is rest.headers
+
+    async def keepalive(self, ws):
+        if not self.subscription_valid:
+            raise TransportError("GRVT private session expired")
+        return False
+
+    async def url(self):
+        self.handshake_headers = await self.adapter.rest.session()
+        return f"wss://trades.{self.settings.grvt.domain}/ws/full"
+
+    async def subscribe(self, ws):
+        account = self.adapter.rest.account
+        self.sequences = {}
+        for request_id, stream in enumerate(("v1.order", "v1.fill", "v1.position"), 1):
+            request = grvt_subscribe(stream, account, request_id)
+            reply = await self.command(ws, request, lambda m, i=request_id: m.get("id") == i)
+            self.sequences[stream] = StreamSequence(request, reply)
+
+    async def receive(self, feed, raw):
+        message = json.loads(raw)
+        stream = message.get("stream")
+        if not self.subscription_valid or message.get("error") or stream not in self.sequences:
+            raise TransportError("GRVT private subscription lost")
+        try:
+            if not self.sequences[stream].accept(message):
+                return
+        except (KeyError, TypeError, ValueError) as exc:
+            # A position read cannot restore the subscription's sequence.
+            raise TransportError("GRVT private sequence gap") from exc
+        row = message["feed"]
+        if row["sub_account_id"] != self.adapter.rest.account:
+            raise TransportError("GRVT private account mismatch")
+        if stream == "v1.position":
+            key = "perp:" + row["instrument"]
+            if feed.watches(key):
+                value = grvt_position(row)
+                feed.update(key, value, value.source_time_ms)
+            return
+        if stream == "v1.order":
+            item, = row["legs"]
+            order = feed.find_order(MARKET_PERP, item["instrument"], row["metadata"]["client_order_id"])
+            if order is None or order.dispatch is None:
+                return
+            pending = ExecutionResult(0, None, requested_qty=order.requested, client_order_id=order.client_id,
+                                      exchange_order_id=order.exchange_id, unknown=True)
+            result = self.adapter.order_state(order.leg, pending, row, order.side, order.dispatch)
+            if result is pending:
+                return
+            feed.bind_order_id(order, result.exchange_order_id)
+            self.execution(feed, order, result, terminal=not result.unknown)
+            return
+        order = feed.find_order(MARKET_PERP, row["instrument"], row["client_order_id"])
+        if (order is None or order.needs_read or order.dispatch is None
+                or order.exchange_id not in (None, row.get("order_id"))
+                or not self.adapter.matches_fill(row, order.leg, order.client_id, order.side, order.dispatch["signer"])):
+            return
+        with feed.order_event(order, stream):
+            # v1.fill has no signing nonce. Only the signed order can bind its ID.
+            feed.update_trade(order, require_order_id=row["order_id"], identity=row["trade_id"],
+                              qty=float(decimal_field(row, "size")), price=float(decimal_field(row, "price")),
+                              fees=self.adapter.fees([row]), stamp=event_ms(row))
+
+
 class HyperStream(Stream):
     wire_client_id = staticmethod(_cloid)
     rest_publication_market = MARKET_PERP
@@ -1176,21 +1255,30 @@ class HyperStream(Stream):
                 if not isinstance(row, dict):
                     continue
                 cid = row.get("cloid")
-                if not isinstance(cid, str) or (tracked := feed.orders.get(cid)) is None:
+                if not isinstance(cid, str):
+                    continue
+                tracked = feed.orders.get(cid)
+                if tracked is None and item.get("status") != "openInterestCapCanceled":
                     continue
                 with feed.order_event(tracked, channel):
                     oid, coin = row.get("oid"), row.get("coin")
                     side = "buy" if row.get("side") == "B" else "sell" if row.get("side") == "A" else None
-                    if type(oid) is not int or oid <= 0 or coin != tracked.leg.raw_symbol or side != tracked.side:
+                    if type(oid) is not int or oid <= 0 or not isinstance(coin, str) or side is None:
                         raise ValueError("Hyperliquid private order identity mismatch")
-                    order = feed.find_order(tracked.leg.market, coin, tracked.client_id, oid)
+                    if tracked is not None:
+                        if coin != tracked.leg.raw_symbol or side != tracked.side:
+                            raise ValueError("Hyperliquid private order identity mismatch")
+                        feed.find_order(tracked.leg.market, coin, tracked.client_id, oid)
                     status = item["status"]
                     if not isinstance(status, str):
                         raise ValueError("invalid Hyperliquid private order status")
-                    filled, terminal, reject = order_execution(row, status)
-                    feed.update_order(order, filled=filled, price=None, terminal=terminal,
-                                      reject_class=reject, reject_reason=status if reject else None,
+                    filled, terminal, reject, reason = order_execution(row, status)
+                    feed.update_order(tracked, filled=filled, price=None, terminal=terminal,
+                                      reject_class=reject, reject_reason=reason,
                                       needs_fill_time=filled > 0)
+                    if reason == OPEN_INTEREST_LIMIT and (tracked is None or not tracked.needs_read):
+                        leg = tracked.leg if tracked is not None else LegKey("hyper", MARKET_PERP, coin)
+                        feed.note_entry_limit(leg, side, cid, str(oid), filled)
             return
         if channel not in ("userFills", "spotState", "allDexsClearinghouseState"):
             return
@@ -1361,6 +1449,7 @@ class LighterStream(Stream):
 
 
 _PRIVATE_STREAMS = {
+    "grvt": GrvtStream,
     "binance": BinanceStream, "aster": AsterStream, "bybit": BybitStream,
     "gate": GateStream, "kucoin": KucoinStream, "bitget": BitgetStream,
     "mexc": MexcStream, "phemex": PhemexStream, "hyper": HyperStream,

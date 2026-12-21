@@ -560,7 +560,19 @@ _POSITION_LOCK_SQL = """insert into guard_position_journal(account_id, position_
     on conflict(account_id, position_key) do update set account_id=excluded.account_id where false"""
 
 
-_ADMISSION_FACTS_SQL = "select * from guard_admission_facts($1,$2,$3,$4,$5,$6,$7::jsonb)"
+# An edit preserves the original setup only until the first committed renewal.
+# Only a leg entering from flat can need it. Check once for both legs,
+# excluding proposals that never took effect.
+_ADMISSION_FACTS_SQL = """
+    select facts.*, case when facts."authorization" ->> 'id' <> $5
+        and '0'::jsonb in (facts.grant_row #> '{position_ledger,buy,qty}',
+                           facts.grant_row #> '{position_ledger,sell,qty}')
+        then not exists (
+            select from live_order_authorizations
+            where deal_id = $2 and order_id = $5 and id <> order_id
+              and not is_policy_edit and committed_at is not null
+        ) else false end as keeps_original_setup
+    from guard_admission_facts($1,$2,$3,$4,$5,$6,$7::jsonb) facts"""
 _CLAIM_ATTEMPTS_SQL = "select * from guard_claim_attempts($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb)"
 # Claims that found their facts changed are checked again on the new facts.
 # Every retry means another writer committed a checked fact in between, so a

@@ -16,6 +16,7 @@ USD_FACE_VALUE_QUOTES = frozenset({
 OPEN_SIZE_UNITS = ("token", "usd")
 
 _EXCHANGE_NAMES = {
+    "grvt": "GRVT",
     "binalpha": "Binance Alpha", "hyper": "Hyperliquid", "kucoin": "KuCoin",
     "lighter": "Lighter Core", "lighterrh": "Lighter on Robinhood Chain", "mexc": "MEXC", "okx": "OKX",
 }

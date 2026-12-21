@@ -118,11 +118,11 @@ Install `docker.io` and `docker-compose-v2` on Ubuntu. From the release source
 directory on your VPS, run:
 
 ```bash
-sudo docker build --pull --no-cache --platform linux/amd64 -t spreadex-executor:0.1.1 .
+sudo docker build --pull --no-cache --platform linux/amd64 -t spreadex-executor:0.1.2 .
 ```
 
 Save `engine.pub` from the same trusted GitHub release in that directory and
-run `sudo bash manage.sh install spreadex-executor:0.1.1`. Enter the Owner ID from
+run `sudo bash manage.sh install spreadex-executor:0.1.2`. Enter the Owner ID from
 **Set up your own server**, the WSS address from the release, your VPS IPv4
 address and Telegram bot token. Link your bot, register the public key and
 activate the server as described above.
@@ -144,10 +144,18 @@ If you copy a command from the website, replace only `sudo spreadex` with
 | Binance, Bybit, Gate, KuCoin, MEXC, OKX | Use a key with read and trade permissions. Executor verifies that withdrawals are disabled. |
 | Aster, Hyperliquid | For Aster, use a Pro API wallet with withdrawals disabled. For Hyperliquid, use an approved agent wallet key. |
 | Bitget | Use a key with trade and account read permissions. Disable withdrawals and transfers in Bitget. Executor verifies the withdrawal restriction for UTA keys. For Classic keys, the website shows “Withdrawal permissions unknown”. |
+| GRVT | Create a [Trading Account API key](https://help.grvt.io/en/articles/9614688-what-are-api-keys) with only `View` and `Trade`. Disable `Transfer` and restrict access to your VPS IP. The website shows “Withdrawal permissions unknown”. |
 | Lighter Core | Restrict the API key to specific spot or perp markets in Lighter. This disables withdrawals and transfers. An IP restriction or expiration date alone is insufficient. |
 | Lighter on Robinhood Chain | Use a Robinhood Chain trading API key. The website shows “Withdrawal permissions unknown”. |
 | Phemex | Select `Read & Trade` and disable withdrawals on the exchange. The website shows “Withdrawal permissions unknown”. |
+| Kraken | For linear `PF_` perpetuals, create a Kraken Futures key with General API set to `Full Access` and Withdrawal API set to `No Access`. Executor checks the permissions and account ID. New positions use isolated margin. |
 | Binance Alpha | Use a Binance browser session. See the setup steps below. |
+
+For **GRVT**, enter the API key, Trading Account ID, and the address and private
+key of the dedicated API signer on your VPS. **Never enter your main wallet's
+private key.** Executor checks the account ID and verifies that the private key
+matches the address you entered. Check the signer's permissions in GRVT because
+the login response does not list them.
 
 For Lighter Core, first set the allowed markets through the Lighter API and sign
 the change with your main wallet. On the VPS, choose **Lighter Core** and enter
@@ -297,9 +305,10 @@ sudo spreadex rotate-account
 ```
 
 A replacement key must belong to the same account and cover the markets of
-active authorizations, open positions, and unreconciled orders. If Phemex does
-not return an account ID, finish trading and reconciliation, then cancel any
-pending authorizations or wait for them to expire. If orders still need
+active authorizations, open positions, and unreconciled orders. If the
+exchange does not return an account ID (as can happen with Phemex),
+finish trading and reconciliation, then cancel any pending authorizations or
+wait for them to expire. If orders still need
 reconciliation after replacement, run `recheck-account` again.
 
 After a successful replacement, Executor clears the old key from its active

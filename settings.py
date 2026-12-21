@@ -1,9 +1,39 @@
 """Exchange connection settings shared by the host and execution adapters."""
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
+from executor.common.environment import get_env_str as _env_str
 from executor.lighter import LIGHTER_VENUES, LighterVenue
+
+
+@dataclass(frozen=True)
+class GrvtNetwork:
+    """Keep signing, authentication and both market data clients on one network."""
+    domain: str
+    chain_id: int
+
+    @property
+    def market_ws(self) -> str:
+        return f"wss://market-data.{self.domain}/ws/full"
+
+    @property
+    def market_api(self) -> str:
+        return f"https://market-data.{self.domain}/full/v1"
+
+
+GRVT_NETWORKS = {
+    "mainnet": GrvtNetwork("grvt.io", 325),
+    "testnet": GrvtNetwork("testnet.grvt.io", 326),
+}
+
+
+def grvt_network() -> GrvtNetwork:
+    network = GRVT_NETWORKS.get(_env_str("TRADING_GRVT_NETWORK", "mainnet").lower())
+    if network is None:
+        raise ValueError("TRADING_GRVT_NETWORK must be mainnet or testnet")
+    return network
 
 
 @dataclass(frozen=True)
@@ -24,8 +54,10 @@ class Settings:
     okx_rest: str
     bitget_rest: str
     gate_rest: str
+    grvt: GrvtNetwork
     kucoin_rest_fut: str
     phemex_rest: str
+    kraken_rest: str
     mexc_rest_spot: str
     mexc_rest_fut: str
     kucoin_rest_spot: str
@@ -40,9 +72,6 @@ class Settings:
 
 
 def load_settings() -> Settings:
-    import os
-    def _env_str(name, default):
-        return str(os.environ.get(name, default)).strip() or default
     def _env_float(name, default, *, allow_zero=False):
         try:
             value = float(os.environ.get(name, default))
@@ -85,8 +114,10 @@ def load_settings() -> Settings:
         okx_rest=_env_str("TRADING_OKX_REST", "https://www.okx.com"),
         bitget_rest=_env_str("TRADING_BITGET_REST", "https://api.bitget.com"),
         gate_rest=_env_str("TRADING_GATE_REST", "https://api.gateio.ws"),
+        grvt=grvt_network(),
         kucoin_rest_fut=_env_str("TRADING_KUCOIN_REST_FUT", "https://api-futures.kucoin.com"),
         phemex_rest=_env_str("TRADING_PHEMEX_REST", "https://api.phemex.com"),
+        kraken_rest=_env_str("TRADING_KRAKEN_REST", "https://futures.kraken.com"),
         mexc_rest_spot=_env_str("TRADING_MEXC_REST_SPOT", "https://api.mexc.com"),
         mexc_rest_fut=_env_str("TRADING_MEXC_REST_FUT", "https://contract.mexc.com"),
         kucoin_rest_spot=_env_str("TRADING_KUCOIN_REST_SPOT", "https://api.kucoin.com"),

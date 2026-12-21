@@ -14,7 +14,9 @@ from executor.common.public_errors import (
     public_market_symbol,
 )
 from executor.execution import (
+    ENTRY_GRID_CHANGED,
     ENTRY_TURNOVER_LIMIT,
+    OPEN_INTEREST_LIMIT,
     ORDER_INTERVAL_PENDING,
     ExecutionFee,
     ExecutionResult,
@@ -24,12 +26,13 @@ from executor.execution import (
     RejectClass,
 )
 from executor.models import LegKey, parse_leg
+from executor.settings import grvt_network
 
 # A bounded envelope for position snapshots and batched subscription events.
 MAX_FRAME_BYTES = 1024 * 1024
 ACCOUNT_LABEL_MAX_LENGTH = 80
 # Signed, one-way performance samples share the authenticated channel.
-PROTOCOL_VERSION = 32
+PROTOCOL_VERSION = 33
 # Installation identity for the trusted, shared hosted service; never a user ID.
 HOSTED_IDENTITY = 0
 HOSTED_TARGET = "hosted"
@@ -202,6 +205,20 @@ def require_leg(value: object, name: str) -> LegKey:
     return leg
 
 
+def network_fields(*legs: LegKey) -> dict:
+    # A separate Executor may use another GRVT network with identical symbol and account formats.
+    if any(leg.exchange == "grvt" for leg in legs):
+        return {"grvtChainId": grvt_network().chain_id}
+    return {}
+
+
+def require_matching_network(payload: Mapping, *legs: LegKey) -> None:
+    expected = network_fields(*legs).get("grvtChainId")
+    chain = payload.get("grvtChainId")
+    if expected is not None and (type(chain) is not int or chain != expected):
+        raise GuardProtocolError("GRVT network mismatch")
+
+
 def scope_payload(scope: ExecutionScope) -> dict:
     return {
         "userId": scope.user_id,
@@ -214,6 +231,7 @@ def scope_payload(scope: ExecutionScope) -> dict:
         "buyLeg": scope.buy_leg.as_payload(),
         "sellLeg": scope.sell_leg.as_payload(),
         "anchor": dict(scope.anchor),
+        **network_fields(scope.buy_leg, scope.sell_leg),
     }
 
 
@@ -223,7 +241,7 @@ def parse_scope(value: object) -> ExecutionScope:
     anchor = value.get("anchor")
     if not isinstance(anchor, dict):
         raise GuardProtocolError("scope.anchor is invalid")
-    return ExecutionScope(
+    scope = ExecutionScope(
         user_id=require_int(value.get("userId"), "scope.userId"),
         deal_id=require_string(value.get("dealId"), "scope.dealId", max_length=32),
         grant_id=require_string(value.get("grantId"), "scope.grantId", max_length=32),
@@ -241,10 +259,15 @@ def parse_scope(value: object) -> ExecutionScope:
         authorization_id=(require_string(value["authorizationId"], "scope.authorizationId", max_length=32)
                           if value.get("authorizationId") is not None else None),
     )
+    require_matching_network(value, scope.buy_leg, scope.sell_leg)
+    return scope
 
 
 def instrument_payload(value: InstrumentMeta) -> dict:
-    return dataclasses.asdict(value)
+    payload = dataclasses.asdict(value)
+    if value.full_close_qty_step is None:
+        del payload["full_close_qty_step"]
+    return payload
 
 
 def position_payload(value: PositionSnapshot) -> dict:
@@ -304,7 +327,9 @@ def result_payload(value: ExecutionResult) -> dict:
 ENTRY_REFUSAL_REASONS = frozenset({
     "entry_spread_below_limit", "entry_price_outside_limit", "entry_portion_limit", ENTRY_TURNOVER_LIMIT,
 })
-_PUBLIC_ORDER_REASONS = EXECUTOR_ERROR_CODES | {ORDER_INTERVAL_PENDING, "quote_changed"} | ENTRY_REFUSAL_REASONS
+_PUBLIC_ORDER_REASONS = EXECUTOR_ERROR_CODES | ENTRY_REFUSAL_REASONS | {
+    ENTRY_GRID_CHANGED, OPEN_INTEREST_LIMIT, ORDER_INTERVAL_PENDING, "quote_changed",
+}
 _SUBMISSION_ERROR = re.compile(
     r"(?:http:[1-5][0-9]{2}(?::-?[0-9]{1,12})?|(?:adapter|transport):[A-Za-z_][A-Za-z0-9_]{0,79}|invalid_response:[1-5][0-9]{2})"
 )

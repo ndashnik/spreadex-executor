@@ -32,6 +32,7 @@ from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from executor.adapters.credentials import MARGIN_MODES
+from executor.capacity import exact
 from executor.common.public_errors import normalize_execution_error_code
 from executor.models import LegKey
 
@@ -42,6 +43,8 @@ if TYPE_CHECKING:
 # A local, pre-admission pacing refusal. Unlike an exchange/IP throttle it
 # delays entries only; position reductions may still proceed.
 ORDER_INTERVAL_PENDING = "order_interval_pending"
+ENTRY_GRID_CHANGED = "entry_grid_changed"
+OPEN_INTEREST_LIMIT = "open_interest_limit"
 SYMBOL_NOT_WHITELISTED = "symbol_not_whitelisted"
 # An order's repeated entries reached their turnover limit; only a new order opens more.
 ENTRY_TURNOVER_LIMIT = "entry_turnover_limit"
@@ -230,7 +233,7 @@ class ExecutionResult:
     client_order_id: str | None = None
     exchange_order_id: str | None = None
     reject_class: RejectClass | None = None
-    reject_reason: str | None = None  # raw venue code/message, server-side diagnostics only
+    reject_reason: str | None = None  # venue diagnostic or public reason for an unfilled remainder
     retry_after_sec: float | None = None
     unknown: bool = False
     # Some venues accept a spot MARKET buy only as a quote-currency budget.
@@ -312,16 +315,25 @@ def preserve_execution_evidence(
     )
     changed_order = (previous.exchange_order_id is not None and current.exchange_order_id is not None
                      and previous.exchange_order_id != current.exchange_order_id)
+    # The cancellation describes the remainder at a specific cumulative
+    # fill. Keep it with that fill through a conflict or a price-only update.
+    limited = previous.filled and previous.reject_reason == OPEN_INTEREST_LIMIT
     if regressed or missing_order or changed_order:
+        reason = current.reject_reason
+        if limited:
+            reason = previous.reject_reason
+        elif changed_order:
+            reason = "venue order identity changed during reconciliation"
+        elif not reason or reason == OPEN_INTEREST_LIMIT:
+            reason = "order evidence regressed during reconciliation"
         return replace(
-            previous, unknown=True, reject_class=None,
-            reject_reason=("venue order identity changed during reconciliation" if changed_order
-                           else current.reject_reason or "order evidence regressed during reconciliation"),
+            previous, unknown=True, reject_class=None, reject_reason=reason,
             submission_error=submission_error,
         )
     same_fill = current.filled_qty == previous.filled_qty
     return replace(
         current,
+        reject_reason=previous.reject_reason if same_fill and limited else current.reject_reason,
         submission_error=submission_error,
         exchange_order_id=current.exchange_order_id or previous.exchange_order_id,
         avg_price=(current.avg_price or previous.avg_price) if same_fill else current.avg_price,
@@ -430,7 +442,9 @@ def canonicalize_execution_result(
             filled_qty = requested_qty
             discard_fees = True
             outcome_invalid = True
-    if filled_qty > 0.0 and avg_price is None:
+    # A pending execution can legitimately be waiting for its price. Keep
+    # its venue reason intact through the checkpoint and the subsequent read.
+    if filled_qty > 0.0 and avg_price is None and result.unknown is not True:
         reasons.append("positive fill has no average price")
         outcome_invalid = True
 
@@ -678,6 +692,29 @@ class InstrumentMeta:
     # The margin modes this instrument offers, when the venue limits them per
     # instrument (an isolated-only market). None: the venue's usual choice.
     margin_modes: tuple[str, ...] | None = None
+    # Some venues accept an exact remaining position outside the ordinary lot grid.
+    # The signing precision is never a grid for partial orders.
+    full_close_qty_step: float | None = None
+
+    @property
+    def position_step(self) -> float:
+        """Do not hide an executable residual inside an ordinary lot's tolerance."""
+        return self.full_close_qty_step or self.qty_step
+
+    def allows_full_close_exemption(self, qty: float | None) -> bool:
+        """The entire position must be expressible without rounding."""
+        return (self.min_notional_reduce_only == "full_close"
+                and qty is not None and math.isfinite(qty) and qty > 0
+                and (self.full_close_qty_step is not None or qty >= self.min_qty)
+                and exact(qty) % exact(self.position_step) == 0)
+
+    def quantity_grid(self, position_qty: float = 0.0, *, capacity: float | Fraction = 0.0) -> tuple[float, float]:
+        """Only an entire off-grid position can be taken as one indivisible order."""
+        if (self.full_close_qty_step is not None and position_qty > 0
+                and (position_qty < self.qty_step or capacity == math.inf or exact(capacity) >= exact(position_qty))
+                and exact(position_qty) % exact(self.qty_step) and self.allows_full_close_exemption(position_qty)):
+            return position_qty, position_qty
+        return self.qty_step, max(self.qty_step, self.min_qty)
 
     def __post_init__(self) -> None:
         if self.min_notional_reduce_only not in ("apply", "exempt", "full_close"):
@@ -703,6 +740,11 @@ class InstrumentMeta:
                 raise ValueError("significant-figure price_tick must be a power of ten")
         if self.qty_step <= 0.0:
             raise ValueError("instrument qty_step must be positive")
+        if self.full_close_qty_step is not None and (
+            self.min_notional_reduce_only != "full_close" or isinstance(self.full_close_qty_step, bool)
+            or not 0 < self.full_close_qty_step <= self.qty_step
+        ):
+            raise ValueError("invalid instrument full_close_qty_step")
         if self.min_qty < 0.0:
             raise ValueError("instrument min_qty must not be negative")
         if self.min_notional < 0.0:
@@ -789,6 +831,7 @@ class TradeAdapter(Protocol):
         created_at_ms: int | None = None,
         exchange_order_id: str | None = None,
         known_fill: ExecutionResult | None = None,
+        reduce_only: bool = False,
     ) -> ExecutionResult:
         """Resolve a previously dispatched request without submitting it again.
 

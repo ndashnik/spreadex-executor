@@ -71,6 +71,7 @@ from executor.budget import VenueBudget
 from executor.cache import AsyncTTLCache
 from executor.capacity import add_qty
 from executor.execution import (
+    OPEN_INTEREST_LIMIT,
     ExecutionFee,
     ExecutionResult,
     InstrumentMeta,
@@ -113,7 +114,10 @@ _REJECTS: tuple[tuple[str, RejectClass], ...] = (
     ("insufficient spot balance", RejectClass.INSUFFICIENT_FUNDS),
     ("does not exist", RejectClass.PERMISSION),
     ("must deposit", RejectClass.PERMISSION),
-    ("open interest cap", RejectClass.VENUE_UNAVAILABLE),
+    ("open interest is at cap", RejectClass.SYMBOL_REDUCE_ONLY),
+    ("open interest is capped", RejectClass.SYMBOL_REDUCE_ONLY),
+    ("open interest cap", RejectClass.SYMBOL_REDUCE_ONLY),
+    ("open interest too quickly", RejectClass.SYMBOL_REDUCE_ONLY),
     ("rate limit", RejectClass.RATE_LIMIT),
 )
 # orderStatus reports symbolic reasons separately from the placement text.
@@ -125,10 +129,10 @@ _ORDER_STATUS_REJECTS = {
     "reduceOnlyRejected": RejectClass.NO_POSITION,
     "badAloPxRejected": RejectClass.PRICE_LIMIT,
     "badTriggerPxRejected": RejectClass.PRICE_LIMIT,
-    "positionIncreaseAtOpenInterestCapRejected": RejectClass.VENUE_UNAVAILABLE,
-    "positionFlipAtOpenInterestCapRejected": RejectClass.VENUE_UNAVAILABLE,
-    "tooAggressiveAtOpenInterestCapRejected": RejectClass.VENUE_UNAVAILABLE,
-    "openInterestIncreaseRejected": RejectClass.VENUE_UNAVAILABLE,
+    "positionIncreaseAtOpenInterestCapRejected": RejectClass.SYMBOL_REDUCE_ONLY,
+    "positionFlipAtOpenInterestCapRejected": RejectClass.SYMBOL_REDUCE_ONLY,
+    "tooAggressiveAtOpenInterestCapRejected": RejectClass.SYMBOL_REDUCE_ONLY,
+    "openInterestIncreaseRejected": RejectClass.SYMBOL_REDUCE_ONLY,
     "insufficientSpotBalanceRejected": RejectClass.INSUFFICIENT_FUNDS,
     "oracleRejected": RejectClass.PRICE_LIMIT,
     "perpMaxPositionRejected": RejectClass.SIZE_INVALID,
@@ -149,6 +153,15 @@ def classify(message: str) -> RejectClass:
         if needle in text:
             return reject_class
     return classify_size_reject_text(text) or RejectClass.OTHER
+
+
+def _reject_reason(reject: RejectClass, message: str) -> str:
+    return OPEN_INTEREST_LIMIT if reject is RejectClass.SYMBOL_REDUCE_ONLY else message
+
+
+def _rejected(message: str, client_order_id: str | None) -> ExecutionResult:
+    reject = classify(message)
+    return ExecutionResult.rejected(reject, _reject_reason(reject, message), client_order_id)
 
 
 def _cloid(client_order_id: str | None) -> str | None:
@@ -177,7 +190,7 @@ def _num(value: Any) -> float | None:
         return None
 
 
-def order_execution(order: dict, status: str) -> tuple[float, bool, RejectClass | None]:
+def order_execution(order: dict, status: str) -> tuple[float, bool, RejectClass | None, str | None]:
     """Normalize the cumulative state shared by orderStatus and orderUpdates."""
     try:
         original = Decimal(str(order.get("origSz")))
@@ -193,9 +206,14 @@ def order_execution(order: dict, status: str) -> tuple[float, bool, RejectClass 
         raise ValueError("invalid origSz/sz") from exc
     rejected = status == "rejected" or status.endswith("Rejected")
     terminal = rejected or status in ("filled", "canceled", "scheduledCancel") or status.endswith("Canceled")
-    reject = (_ORDER_STATUS_REJECTS.get(status, RejectClass.OTHER)
-              if rejected and filled == 0 and status != "iocCancelRejected" else None)
-    return filled, terminal, reject
+    # A canceled remainder can carry a limit even though the trade is a fill.
+    # A reject class on a positive execution would contradict the fill.
+    if status == "openInterestCapCanceled" and remaining > 0:
+        return filled, terminal, None if filled else RejectClass.SYMBOL_REDUCE_ONLY, OPEN_INTEREST_LIMIT
+    reject = None
+    if filled == 0 and status != "iocCancelRejected":
+        reject = _ORDER_STATUS_REJECTS.get(status, RejectClass.OTHER if rejected else None)
+    return filled, terminal, reject, _reject_reason(reject, status) if reject else None
 
 
 def _pending_order(requested: float, client_id: str | None, reason: str, *,
@@ -553,15 +571,13 @@ class HyperliquidAdapter:
         if status != 200:
             # The gateway explicitly refused the request.
             text = _envelope_error(body) or str(body)[:200]
-            return ExecutionResult.rejected(
-                classify(text), f"HTTP {status} {text}", client_order_id)
+            return _rejected(f"HTTP {status} {text}", client_order_id)
         return self._from_place(requested, client_order_id, body)
 
     def _from_place(self, requested: float, client_order_id: str | None, body: dict) -> ExecutionResult:
         envelope = _envelope_error(body)
         if envelope is not None:
-            return ExecutionResult.rejected(
-                classify(envelope), envelope, client_order_id)
+            return _rejected(envelope, client_order_id)
         statuses = (((body.get("response") or {}).get("data") or {}).get("statuses"))
         if not isinstance(statuses, list) or not statuses:
             return _pending_order(requested, client_order_id, "unparsable order response")
@@ -572,7 +588,7 @@ class HyperliquidAdapter:
                 # Accepted and expired with nothing filled — the canary case.
                 return ExecutionResult(0.0, None, requested_qty=requested,
                                  client_order_id=client_order_id)
-            return ExecutionResult.rejected(classify(str(error)), str(error), client_order_id)
+            return _rejected(str(error), client_order_id)
         filled = entry.get("filled")
         if isinstance(filled, dict):
             qty = _num(filled.get("totalSz"))
@@ -629,6 +645,28 @@ class HyperliquidAdapter:
             notional += float(fill["sz"]) * price
         return notional / quantity
 
+    async def _resolve_terminal(self, leg: LegKey, result: ExecutionResult, tracked, checkpoint) -> ExecutionResult:
+        """Merge events received during the REST reads before confirming a final size."""
+        def with_stream(current: ExecutionResult) -> ExecutionResult:
+            if tracked is None or tracked.exchange_id != current.exchange_order_id:
+                return current
+            merged = tracked.merge_result(current)
+            # REST proves the final size. A trade can supply its exact price
+            # before the terminal status arrives on the private stream.
+            if current.unknown and merged.avg_price is not None and merged.filled_qty == current.filled_qty:
+                return replace(merged, unknown=False)
+            return merged
+
+        terminal = with_stream(result)
+        if not terminal.filled or terminal.avg_price is not None or terminal.filled_qty != result.filled_qty:
+            return terminal
+        if checkpoint is not None:
+            await checkpoint(terminal)
+        avg = await self._fill_price(leg, terminal.exchange_order_id, terminal.filled_qty)
+        if avg is not None:
+            terminal = replace(terminal, avg_price=avg, unknown=False)
+        return with_stream(terminal)
+
     async def reconcile_order(self, leg: LegKey, requested_qty: float,
                               client_order_id: str, *, exchange_order_id: str | None = None,
                               search_history: bool = False, invalidate_missing: bool = False,
@@ -637,20 +675,26 @@ class HyperliquidAdapter:
                               **_fingerprint) -> ExecutionResult:
         """Read one result for Guard. A lookup miss never proves a zero fill."""
         _, tracked = tracked_private_order(self, leg, client_order_id, exchange_order_id)
-        cached = (replace(tracked.result, requested_qty=requested_qty)
-                  if tracked is not None and tracked.result is not None else None)
+
+        def stream_result():
+            if tracked is None or tracked.result is None:
+                return None
+            # An inconsistent stream can still establish the order ID and
+            # a lower bound, but the addressed read must confirm the size.
+            result = tracked.result
+            return replace(result, requested_qty=requested_qty, unknown=result.unknown or tracked.needs_read,
+                           reject_class=None if tracked.needs_read else result.reject_class)
+
+        cached = stream_result()
         if cached is not None:
             if not cached.unknown:
                 return cached
             if cached.exchange_order_id is not None:
                 exchange_order_id = cached.exchange_order_id
-                if cached.filled and tracked.terminal_qty == cached.filled_qty:
+                if cached.filled and not tracked.needs_read and tracked.terminal_qty == cached.filled_qty:
                     # The status frame already proves the final size. Fetch only
                     # fills if they arrived before the stream could bind the oid.
-                    if checkpoint is not None:
-                        await checkpoint(cached)
-                    avg = await self._fill_price(leg, exchange_order_id, cached.filled_qty)
-                    return replace(cached, avg_price=avg, unknown=False) if avg is not None else cached
+                    return await self._resolve_terminal(leg, cached, tracked, checkpoint)
         oid = int(exchange_order_id) if exchange_order_id is not None else None
         cloid = _cloid(client_order_id)
         pending = cached or _pending_order(requested_qty, client_order_id, "unconfirmed after guard recovery", oid=oid)
@@ -674,10 +718,9 @@ class HyperliquidAdapter:
                            and (order.get("oid") == oid if oid is not None else str(order.get("cloid")).lower() == cloid)]
                 if len(matches) != 1:
                     if not matches and oid is None and not pending.filled and invalidate_missing:
-                        if tracked is not None and tracked.result is not None and (
-                            tracked.exchange_id is not None or tracked.result.filled
-                        ):
-                            return replace(tracked.result, requested_qty=requested_qty)
+                        latest = stream_result()
+                        if latest is not None and (latest.exchange_order_id is not None or latest.filled):
+                            return latest
                         if await self._rest.invalidate_pending_order():
                             return replace(pending, unknown=False, reject_reason="Hyperliquid nonce invalidated")
                     return pending
@@ -702,21 +745,18 @@ class HyperliquidAdapter:
         if not isinstance(order_status, str):
             return pending
         try:
-            filled, terminal, reject = order_execution(order, order_status)
+            filled, terminal, reject, reason = order_execution(order, order_status)
         except ValueError:
             return replace(pending, reject_reason="invalid origSz/sz in orderStatus")
         avg = pending.avg_price if pending.filled_qty == filled else None
         result = ExecutionResult(filled, avg, requested_qty=requested_qty, client_order_id=client_order_id,
                                  exchange_order_id=str(resolved_oid), reject_class=reject,
-                                 reject_reason=order_status if reject or not terminal else None,
+                                 reject_reason=reason if terminal else order_status,
                                  unknown=not terminal or (filled > 0 and avg is None))
-        if terminal and filled and avg is None:
-            if checkpoint is not None:
-                await checkpoint(preserve_execution_evidence(pending, result))
-            avg = await self._fill_price(leg, resolved_oid, filled)
-            if avg is not None:
-                result = replace(result, avg_price=avg, unknown=False)
-        return preserve_execution_evidence(pending, result)
+        result = preserve_execution_evidence(pending, result)
+        if not terminal or result.filled_qty != filled:
+            return result
+        return await self._resolve_terminal(leg, result, tracked, checkpoint)
 
     async def execution_fees(self, leg, result, **_fingerprint):
         fills = await self._order_fills(leg, result.exchange_order_id, result.filled_qty, metadata=True)

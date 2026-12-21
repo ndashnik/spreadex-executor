@@ -8,13 +8,10 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING
 
-from executor.adapters.rest import NotSentError
+from executor.adapters.rest import REQUEST_LIFETIME_SEC, NotSentError
 from executor.command import finish_cleanup
-
-if TYPE_CHECKING:
-    from executor.execution import ExecutionResult, PositionSnapshot
+from executor.execution import ExecutionResult, PositionSnapshot, preserve_execution_evidence
 
 _CURRENT: ContextVar[dict | None] = ContextVar("venue_dispatch", default=None)
 _PLACEMENT: ContextVar[tuple | None] = ContextVar("venue_placement", default=None)
@@ -80,9 +77,9 @@ def note_submission_error(code: str) -> None:
 
 
 def note_interrupted_order(result: ExecutionResult) -> None:
-    """Keep evidence seen while the in-flight lookup was being cancelled."""
+    """A late stream update must not undo an earlier checkpoint in this attempt."""
     if (state := _CURRENT.get()) is not None:
-        state["interrupted_order"] = result
+        state["interrupted_order"] = preserve_execution_evidence(state.get("interrupted_order"), result)
 
 
 async def checkpoint_order(result: ExecutionResult) -> None:
@@ -121,6 +118,12 @@ async def checkpoint_candidate(order_id: str, observed: ExecutionResult | None) 
 def dispatch_details() -> dict | None:
     state = _CURRENT.get()
     return dict(state["saved"]) if state is not None and state["saved"] is not None else None
+
+
+def history_start_ms(created_at_ms: int, order_id: str | None) -> int:
+    # Journal and venue clocks differ. Only a bound exchange ID lets us
+    # look back one request lifetime without matching an earlier attempt.
+    return max(1, created_at_ms - int(REQUEST_LIFETIME_SEC * 1000)) if order_id else created_at_ms
 
 
 def expected_fee_pct() -> float | None:

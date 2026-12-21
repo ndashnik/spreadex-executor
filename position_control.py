@@ -5,6 +5,7 @@ import time
 from decimal import InvalidOperation
 
 import aiohttp
+import msgspec
 
 from executor.adapters.quant import (
     market_lot_filter,
@@ -22,6 +23,28 @@ log = logging.getLogger(__name__)
 BINANCE_INSTRUMENT_TTL_SEC = 600.0
 _POSITION_CONTROL_POLL_SEC = 2.0
 _SPOT_EXCHANGE_INFO_WEIGHT = 20
+
+
+# The frequent notice poll needs only three fields from the entire table.
+# These acyclic wire records never need the cyclic garbage collector.
+class _Filter(msgspec.Struct, gc=False):
+    filterType: str = ''
+    positionControlSide: str | None = None
+
+
+class _Symbol(msgspec.Struct, gc=False):
+    symbol: str
+    # Decode one symbol at a time. Holding a list per symbol across the whole
+    # table would trigger cyclic GC on almost every poll.
+    filters: msgspec.Raw
+
+
+class _Notices(msgspec.Struct, gc=False):
+    symbols: list[_Symbol]
+
+
+_NOTICES = msgspec.json.Decoder(_Notices)
+_FILTERS = msgspec.json.Decoder(list[_Filter])
 
 
 def parse_instrument(row: dict, *, futures: bool) -> InstrumentMeta:
@@ -62,21 +85,30 @@ class BinanceExchangeInfo:
         self._closed = False
         # Only observed values are stored. A missing key is unknown, not False.
         self.states: dict[str, bool] = {}
+        self._displayed_legs = 0
+        self._last_futures_request = 0.0
         self.task = None
 
-    def start(self):
-        """Poll futures notices for a process that shows them."""
+    def acquire_display(self) -> None:
+        """Share a single notice poll across all displayed futures legs."""
         if self._closed:
             raise RuntimeError('Binance exchangeInfo is closed')
+        self._displayed_legs += 1
         if self.task is None:
             self.task = asyncio.create_task(self._run(), name='binance-exchange-info')
 
+    def release_display(self) -> None:
+        # A pair switch releases before acquiring. Let the current interval
+        # or backoff expire so rapid switches cannot reset the request rate.
+        self._displayed_legs -= 1
+
     def shutdown(self):
         self._closed = True
-        if self.task is not None:
-            self.task.cancel()
+        task, self.task = self.task, None
+        if task is not None:
+            task.cancel()
         return asyncio.gather(
-            *((self.task,) if self.task is not None else ()),
+            *((task,) if task is not None else ()),
             self._futures.close(), self._futures_response.close(), self._spot.close(),
             return_exceptions=True,
         )
@@ -98,19 +130,25 @@ class BinanceExchangeInfo:
             return value
         raise RuntimeError(value or f'symbol {symbol} not in binance exchangeInfo')
 
-    async def _fetch_futures(self, market: str):
-        payload = await self.http.get_json(exchange='binance', market=market, weight=1, url=self._urls[market])
-        if self.task is not None:
-            try:
-                self.update(payload)
-            except ValueError:
-                # A malformed notice must not hide valid instrument rules.
-                log.warning('Invalid Binance position-control data; retaining previous notices', exc_info=True)
-        return payload
+    def _futures_request_started(self) -> None:
+        # REST pacing and Retry-After can hold a request longer than the poll interval.
+        self._last_futures_request = time.monotonic()
+
+    async def _fetch_futures(self, market: str) -> bytes:
+        # Share only the HTTP response. A malformed notice must not hide valid rules.
+        return await self.http.get_json(
+            exchange='binance', market=market, weight=1, url=self._urls[market], loads=bytes,
+            on_request_started=self._futures_request_started,
+        )
+
+    async def _refresh_notices(self) -> None:
+        payload = await self._futures_response.get(MARKET_PERP)
+        if self._displayed_legs:
+            self.update(payload)
 
     async def _load_futures(self, market: str):
         payload = await self._futures_response.get(market)
-        return self._parse_instruments(payload, market)
+        return self._parse_instruments(msgspec.json.decode(payload), market)
 
     async def _load_spot(self, symbol: str) -> InstrumentMeta | None:
         payload = await self.http.get_json(
@@ -147,52 +185,38 @@ class BinanceExchangeInfo:
             raise ValueError('Binance exchangeInfo contains no identifiable symbols')
         return instruments
 
-    def update(self, payload):
-        rows = payload.get('symbols') if isinstance(payload, dict) else None
-        if not isinstance(rows, list) or not rows:
-            raise ValueError('invalid Binance exchangeInfo symbols')
+    def update(self, payload: bytes) -> None:
+        rows = _NOTICES.decode(payload).symbols
+        if not rows:
+            raise msgspec.ValidationError('invalid Binance exchangeInfo symbols')
         updates = {}
         for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get('symbol'), str) or not row['symbol']:
-                raise ValueError('invalid Binance exchangeInfo symbol')
-            filters = row.get('filters')
-            if not isinstance(filters, list):
-                raise ValueError('invalid Binance exchangeInfo filters')
-            for item in filters:
-                if not isinstance(item, dict):
-                    raise ValueError('invalid Binance exchangeInfo filter')
-                if item.get('filterType') != 'POSITION_RISK_CONTROL':
+            if not row.symbol:
+                raise msgspec.ValidationError('invalid Binance exchangeInfo symbol')
+            for item in _FILTERS.decode(row.filters):
+                if item.filterType != 'POSITION_RISK_CONTROL':
                     continue
-                side = item.get('positionControlSide')
-                if not isinstance(side, str) or not side:
-                    raise ValueError('invalid Binance positionControlSide')
+                side = item.positionControlSide
+                if not side:
+                    raise msgspec.ValidationError('invalid Binance positionControlSide')
                 # Binance has not documented the complete enum. Preserve any
                 # non-NONE signal without guessing a direction or permission.
-                symbol = row['symbol']
-                updates[symbol] = updates.get(symbol, False) or side != 'NONE'
+                updates[row.symbol] = updates.get(row.symbol, False) or side != 'NONE'
         # A missing filter is unknown, not evidence that a notice was lifted.
         self.states = self.states | updates
 
     async def _run(self):
         attempt = 0
-        refresh_age = BINANCE_INSTRUMENT_TTL_SEC / 2
-        while True:
-            delay = _POSITION_CONTROL_POLL_SEC
-            started = time.monotonic()
+        while self._displayed_legs:
             try:
-                # Readers and the poller share one rule refresh, including the parse.
-                if self._futures.fresh(MARKET_PERP, max_age=refresh_age):
-                    await self._futures_response.get(MARKET_PERP)
-                else:
-                    await self._futures.get(MARKET_PERP, max_age=refresh_age)
+                await self._refresh_notices()
                 attempt = 0
-                delay = max(0.0, _POSITION_CONTROL_POLL_SEC - (time.monotonic() - started))
-            except asyncio.CancelledError:
-                raise
+                delay = max(0.0, self._last_futures_request + _POSITION_CONTROL_POLL_SEC - time.monotonic())
             except Exception:
                 # The shared HTTP scheduler also honors venue Retry-After.
                 # Failures retain the last notice, and never stop trading.
-                delay = max(delay, backoff_delay(attempt))
+                delay = max(_POSITION_CONTROL_POLL_SEC, backoff_delay(attempt))
                 attempt += 1
                 log.warning('Binance position-control refresh failed; retry in %.1fs', delay, exc_info=True)
             await asyncio.sleep(delay)
+        self.task = None

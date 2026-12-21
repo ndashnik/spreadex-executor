@@ -62,6 +62,7 @@ EXECUTOR_ERROR_CODES = frozenset({
     "remote_account_changed",
     "service_unavailable",
     "symbol_not_whitelisted",
+    "symbol_reduce_only",
     "trading_halted",
     "unsupported_exchange",
     "venue_setup_failed",

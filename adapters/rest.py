@@ -18,16 +18,22 @@ import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
+from yarl import URL
 
 from executor.command import command_is_current
 from executor.common.availability import http_trace
 from executor.common.contracts import GATE_DECIMAL_SIZE
-from executor.execution import ORDER_INTERVAL_PENDING, ExecutionResult, RejectClass, submission_http_error
+from executor.execution import (
+    ORDER_INTERVAL_PENDING,
+    ExecutionResult,
+    RejectClass,
+    submission_http_error,
+)
 from executor.observability import diagnostic_output, timed
 
 if TYPE_CHECKING:
@@ -42,6 +48,10 @@ class HttpResult:
     status: int
     body: Any
     retry_after_sec: float | None = None
+    continuation_token: str | None = None
+    # Only a login exchanges credentials for session headers. Never share a cookie jar.
+    session_headers: dict[str, str] | None = field(default=None, repr=False, compare=False)
+    session_ttl_sec: float | None = None
 
     def __iter__(self):
         # Preserve the established ``status, body = await rest...`` call shape.
@@ -255,6 +265,13 @@ async def http_request(
                 raise TransportError("unexpected exchange redirect", diagnostic_code=f"http:{status}")
             text = await resp.text()
             retry_after = _retry_after_sec(resp.headers.get("Retry-After"))
+            continuation_token = resp.headers.get("Next-Continuation-Token")
+            session_headers = session_ttl = None
+            if "X-Grvt-Account-Id" in resp.headers and "gravity" in resp.cookies:
+                cookie = resp.cookies["gravity"]
+                session_ttl = _retry_after_sec(cookie["max-age"] or cookie["expires"])
+                session_headers = {"X-Grvt-Account-Id": resp.headers["X-Grvt-Account-Id"],
+                                   "Cookie": "gravity=" + cookie.coded_value}
     except (aiohttp.ClientConnectorError, aiohttp.ClientHttpProxyError, aiohttp.ConnectionTimeoutError) as exc:
         message = ("exchange connection unavailable"
                    if isinstance(exc, aiohttp.ClientHttpProxyError) and exc.status == 407
@@ -268,7 +285,7 @@ async def http_request(
         parsed = json.loads(text)
     except ValueError:
         parsed = {"raw_text": text[:500]}
-    return HttpResult(status, parsed, retry_after)
+    return HttpResult(status, parsed, retry_after, continuation_token, session_headers, session_ttl)
 
 
 class _BinanceAlphaAiohttpSend:
@@ -324,9 +341,9 @@ class _BinanceAlphaAiohttpSend:
 class RestClient:
     """Signing and transport for one venue, with the request budget built in.
 
-    Every real request is admitted before its timestamp, signature or nonce
-    exist, and every answer is shown to the budget. A client is never built
-    without one, so no request can leave unmetered.
+    Admission precedes signing and every answer is shown to the budget.
+    Orders that journal their public identity may reserve a nonce and expiry
+    before paired admission.
     """
 
     def __init__(self, send: SendFn | None, meter: Meter, *, ping: str | None = None) -> None:
@@ -384,15 +401,17 @@ class RestClient:
             note_submission_error,
             placement_budget,
         )
-        mutating = method not in {"GET", "HEAD", "OPTIONS"}
-        authorize = dispatch_authority() if mutating and requires_authority else None
+        # A POST used for lookup or cleanup cannot claim a placement slot
+        # or supply the failed submission's diagnostic.
+        guarded_write = requires_authority and method not in {"GET", "HEAD", "OPTIONS"}
+        authorize = dispatch_authority() if guarded_write else None
         if self._warmup is not None:
             # A route with a request in flight needs no ping.
             self._warmup.last_used = time.monotonic()
         with timed("venue_http", **self._timing_fields(method, url)) as timing:
             token = _http_timing.set(timing)
             transport = getattr(self._send, "__self__", None)
-            placement = placement_budget() if mutating else None
+            placement = placement_budget() if guarded_write else None
             pair_slot, check = placement if placement is not None else (None, None)
             write_guard = _guard_venue_write.set((authorize is not None, check))
             reserved = False
@@ -418,12 +437,12 @@ class RestClient:
                                 proxy_refused(self._meter)
                     raise
                 except Exception as exc:
-                    if mutating:
+                    if guarded_write:
                         note_submission_error((exc.diagnostic_code if isinstance(exc, TransportError) else None)
                             or f"transport:{type(exc.__cause__ or exc).__name__}")
                     raise
                 timing["status"] = result.status
-                if mutating and result.status >= 400:
+                if guarded_write and result.status >= 400:
                     note_submission_error(submission_http_error(result.status, result.body))
                 self._meter.observe(method, url, result, budget_params, budget_body)
                 if self._warmup is not None:
@@ -872,6 +891,64 @@ class PhemexRest(RestClient):
         }
         url = f"{self.base}{path}" + (f"?{query}" if query else "")
         return _http_result(await self._request(method, url, headers, payload or None))
+
+
+class KrakenRest(RestClient):
+    """Kraken Futures: base64(HMAC-SHA512(base64-decoded secret,
+    SHA-256(postData + endpoint path))). postData is the encoded parameter
+    string, which travels in the query even for POST and PUT; the endpoint path
+    drops the "/derivatives" prefix. Auth and history keep their full paths."""
+
+    BASE = "https://futures.kraken.com"
+
+    @staticmethod
+    def refusal(status: int, body: Any) -> RejectClass | None:
+        """Only explicit request refusals prove that no order was placed."""
+        if status in (418, 429):
+            return RejectClass.RATE_LIMIT
+        if status in (401, 403):
+            return RejectClass.PERMISSION
+        if status >= 500 or not isinstance(body, dict):
+            return None
+        error = body.get("error")
+        if error == "apiLimitExceeded":
+            return RejectClass.RATE_LIMIT
+        if error in ("authenticationError", "accountInactive", "accountVerificationIncomplete",
+                     "derivativesTermsNotAccepted", "investorTypeNotEligible"):
+            return RejectClass.PERMISSION
+        if error in ("cancelOnly", "marketUnavailable"):
+            return RejectClass.VENUE_UNAVAILABLE
+        if error in ("invalidArgument", "requiredArgumentMissing"):
+            return RejectClass.OTHER
+        return None
+
+    def __init__(self, api_key: str, api_secret: str,
+                 send: SendFn | None = None, base: str | None = None, *, meter: Meter) -> None:
+        self.base = (base or self.BASE).rstrip("/")
+        self.api_key = api_key
+        try:
+            self._secret = base64.b64decode(api_secret, validate=True)
+        except ValueError:
+            self._secret = None
+        # Futures has no server-time read; the charts API root is the smallest
+        # public answer on the same host.
+        super().__init__(send, meter, ping=f"{self.base}/api/charts/v1/")
+
+    async def signed(self, method: str, path: str, params: dict | None = None) -> HttpResult:
+        if not self._secret:
+            raise NotSentError("invalid kraken key format", reject_class=RejectClass.PERMISSION)
+        await self._admit(method, f"{self.base}{path}", params)
+        # Sign the same canonical bytes aiohttp sends, including timestamps and cursors.
+        url = URL(f"{self.base}{path}").with_query(params or {})
+        digest = hashlib.sha256((url.raw_query_string + path.removeprefix("/derivatives")).encode()).digest()
+        headers = {
+            "APIKey": self.api_key,
+            "Authent": base64.b64encode(hmac.new(self._secret, digest, hashlib.sha512).digest()).decode(),
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        # Kraken uses POST for a read. Revoking placement authority must not stop reconciliation.
+        return await self._request(method.upper(), str(url), headers, None,
+                                   requires_authority=path != "/derivatives/api/v3/orders/status")
 
 
 class KucoinRest(RestClient):

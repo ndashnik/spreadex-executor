@@ -90,8 +90,10 @@ including after a restart. Full logs remain on the VPS.
 
 - Disable withdrawals and transfers. Restrict key access to your VPS IP
   address where the exchange supports it. Lighter Core
-  requires a market-restricted API key. For Bitget Classic, Lighter on Robinhood
-  Chain, and Phemex, Executor reports that withdrawal permissions are unknown.
+  requires a market-restricted API key. GRVT requires a Trading Account key
+  and a dedicated signer. Limit the key to View and Trade.
+  For Bitget Classic, GRVT, Lighter on
+  Robinhood Chain, and Phemex, Executor reports that withdrawal permissions are unknown.
   For Binance Alpha, permissions depend on the Binance session. [Exchange requirements](README.md)
 - **🔌 Disconnect Spreadex** in your personal bot blocks new orders, retries
   and approvals. It cancels unsent leverage changes and closes the connection.

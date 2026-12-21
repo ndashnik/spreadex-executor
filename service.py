@@ -23,7 +23,9 @@ from executor.adapters.pool import AdapterPool
 from executor.adapters.private import (
     CHECK_RETRY_SEC,
     POSITION_FRAME_LAG_SEC,
+    PrivateFeed,
     cached_order_result,
+    market_feed,
     retired,
     tracked_private_order,
     wait_for_order_result,
@@ -47,6 +49,7 @@ from executor.common.spread import entry_spread_pct
 from executor.config import GuardSettings, reservation_quote_max_age_ms
 from executor.crypto import KeyRing, credential_context_payload
 from executor.execution import (
+    OPEN_INTEREST_LIMIT,
     ORDER_INTERVAL_PENDING,
     SETUP_ERROR_MARGIN_MODE_UNAVAILABLE,
     SETUP_ERROR_POSITION_MODE_MISMATCH,
@@ -119,6 +122,7 @@ from executor.protocol import (
     require_account_label,
     require_int,
     require_leg,
+    require_matching_network,
     require_number,
     require_string,
     result_payload,
@@ -165,6 +169,7 @@ def _attempt_fingerprint(attempt: Mapping[str, object]) -> dict[str, object]:
     response = attempt.get("response") or {}
     return {
         "side": str(request.get("side") or "") or None,
+        "reduce_only": request.get("reduceOnly") is True,
         "planned_price": (
             float(request["plannedPrice"])
             if request.get("plannedPrice") is not None
@@ -200,6 +205,7 @@ def _account_read_error(exc: Exception, leg: LegKey) -> GuardPublicError:
     reject = getattr(exc, "reject_class", None)
     code = {
         RejectClass.PERMISSION: "credential_check_failed",
+        RejectClass.SYMBOL_REDUCE_ONLY: RejectClass.SYMBOL_REDUCE_ONLY.value,
         RejectClass.POSITION_MODE: SETUP_ERROR_POSITION_MODE_MISMATCH,
         RejectClass.POSITION_PENDING: "position_refresh_busy",
     }.get(reject)
@@ -207,10 +213,11 @@ def _account_read_error(exc: Exception, leg: LegKey) -> GuardPublicError:
             else _venue_unavailable_error(exc, leg.exchange))
 
 
-async def read_instrument(adapter, leg: LegKey) -> InstrumentMeta:
+async def read_instrument(adapter, leg: LegKey, *, opening=False) -> InstrumentMeta:
     """Preserve specific venue refusals during both preview and owner approval."""
     try:
-        return await adapter.instrument(leg)
+        read = getattr(adapter, "opening_instrument", adapter.instrument) if opening else adapter.instrument
+        return await read(leg)
     except TransportError as exc:
         if isinstance(exc, (ContractMetadataError, NotSentError)) or exc.reject_class is not None:
             raise _account_read_error(exc, leg) from exc
@@ -251,6 +258,19 @@ async def _read_together(*reads):
         await finish_cleanup(asyncio.gather(*tasks, return_exceptions=True))
 
 
+def _entry_feed(adapter, leg: LegKey) -> PrivateFeed | None:
+    if leg.exchange == "hyper" and leg.market == MARKET_PERP:
+        return market_feed(adapter, "account")
+    return None
+
+
+def _record_entry(adapter, leg: LegKey, request: Mapping, result: ExecutionResult) -> None:
+    if (result.filled or result.unknown) and request["phase"] == "open":
+        feed = _entry_feed(adapter, leg)
+        if feed is not None:
+            feed.record_entry(leg, request["authorizationId"], request["side"], result)
+
+
 @dataclass
 class _Order:
     """One parsed command, enriched once by preparation before admission."""
@@ -269,6 +289,13 @@ class _Order:
     # Preparation checked the account or read the venue position, so the
     # admission facts read before it may no longer hold.
     refreshed: bool = False
+
+    def validate_opening(self) -> None:
+        feed = _entry_feed(self.adapter, self.leg)
+        if feed is not None and feed.entry_limited(self.leg, self.scope.authorization_id):
+            raise NotSentError(OPEN_INTEREST_LIMIT, reject_class=RejectClass.SYMBOL_REDUCE_ONLY)
+        if validate := getattr(self.submit, "validate_opening", None):
+            validate()
 
 
 class ExecutionGuard:
@@ -765,6 +792,7 @@ class ExecutionGuard:
                 payload.get("accountId"), "accountId", max_length=32
             )
             leg = require_leg(payload.get("leg"), "leg")
+            require_matching_network(payload, leg)
             account = await self._ready_account(
                 user_id, method, await self.store.recoverable_account(user_id=user_id, account_id=account_id),
                 verify=False,
@@ -782,7 +810,8 @@ class ExecutionGuard:
                     async with self.adapters.lease(account_id) as adapter:
                         if method == "preview_taker_fee":
                             return {"takerFeePct": await self._taker_fee(adapter, leg)}
-                        return instrument_payload(await self._instrument_for_margin(adapter, leg, payload.get("marginMode")))
+                        return instrument_payload(await self._instrument_for_margin(
+                            adapter, leg, payload.get("marginMode"), setup=True))
                 except (GuardPublicError, GuardProtocolError):
                     raise
                 except Exception as exc:
@@ -896,9 +925,7 @@ class ExecutionGuard:
                         initial_buy = await self._detached_open_position(scope)
                     # Only the first explicit setup can configure the account.
                     # Adding an entry is never an instruction to restore it.
-                    for role, account_id, leg in (("buy", scope.buy_account_id, scope.buy_leg),
-                                                  ("sell", scope.sell_account_id, scope.sell_leg)):
-                        await self._apply_leg_setup(scope, setup, role, account_id, leg)
+                    await self._apply_setup(scope, setup)
                 elif open_params is not None:
                     observed = await self._check_margin(scope, open_params)
             if observed is None and open_params is not None:
@@ -1076,10 +1103,10 @@ class ExecutionGuard:
                 raise GuardPublicError("venue_setup_failed", exchange=leg.exchange)
         return observed
 
-    async def _instrument_for_margin(self, adapter, leg: LegKey, mode: object) -> InstrumentMeta:
+    async def _instrument_for_margin(self, adapter, leg: LegKey, mode: object, *, setup=False) -> InstrumentMeta:
         if mode is not None and (not isinstance(mode, str) or mode not in MARGIN_MODES):
             raise GuardProtocolError("invalid margin mode")
-        meta = await read_instrument(adapter, leg)
+        meta = await read_instrument(adapter, leg, opening=setup)
         if mode is None or leg.market != MARKET_PERP:
             return meta
         if meta.margin_modes is None or mode in meta.margin_modes:
@@ -1093,44 +1120,54 @@ class ExecutionGuard:
                 return meta
         raise GuardPublicError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, exchange=leg.exchange)
 
-    async def _apply_leg_setup(self, scope: ExecutionScope, grant: Mapping[str, object],
-                               leg_role: str, account_id: str, leg: LegKey) -> None:
-        """Put a perp leg on the setup the user confirmed: one-way position mode,
-        margin mode and leverage, taken from the grant itself and never from the
-        caller. Any refusal or inconclusive answer fails the claim."""
-        margin = _leg_margin(grant, leg_role)
-        if margin is None or leg.market != MARKET_PERP:
-            return
-        try:
-            async with self.adapters.lease(account_id) as adapter:
-                async def authorize():
-                    await self.store.order_authorization(scope, allow_pending=True)
-                    if await self.store.is_halted():
-                        raise GuardPublicError("trading_halted")
-                    current = await self._grant_for_scope(scope, allow_pending=True)
-                    if {current["buy_account_state"], current["sell_account_state"]} != {"active"}:
-                        raise GuardPublicError("account_check_required")
-                    if reason := self._dispatch_unavailable(account_id, adapter):
-                        raise PermissionError(reason)
+    async def _apply_setup(self, scope: ExecutionScope, grant: Mapping[str, object]) -> None:
+        """Validate both legs on their leased adapters before changing either account."""
+        prepared = []
 
-                await authorize()
-                await self._instrument_for_margin(adapter, leg, margin.mode)
+        async def authorize():
+            await self.store.order_authorization(scope, allow_pending=True)
+            if await self.store.is_halted():
+                raise GuardPublicError("trading_halted")
+            current = await self._grant_for_scope(scope, allow_pending=True)
+            if {current["buy_account_state"], current["sell_account_state"]} != {"active"}:
+                raise GuardPublicError("account_check_required")
+            for account_id, _, adapter, _ in prepared:
                 if reason := self._dispatch_unavailable(account_id, adapter):
                     raise PermissionError(reason)
+
+        async with AsyncExitStack() as held:
+            try:
+                for role, account_id, leg in (("buy", scope.buy_account_id, scope.buy_leg),
+                                              ("sell", scope.sell_account_id, scope.sell_leg)):
+                    margin = _leg_margin(grant, role)
+                    if margin is None or leg.market != MARKET_PERP:
+                        continue
+                    adapter = await held.enter_async_context(self.adapters.lease(account_id))
+                    prepared.append((account_id, leg, adapter, margin))
+                if not prepared:
+                    return
+                await authorize()
+                for _, leg, adapter, margin in prepared:
+                    await self._instrument_for_margin(adapter, leg, margin.mode, setup=True)
+            except (CredentialVerificationUnavailable, TransportError) as exc:
+                raise _venue_unavailable_error(exc, leg.exchange) from exc
+
+            for account_id, leg, adapter, margin in prepared:
+                await authorize()
                 try:
                     with dispatch_scope(authorize=authorize):
                         error = await adapter.prepare_leg(leg, margin.mode, margin.leverage)
-                except (CredentialVerificationUnavailable, TransportError, PermissionError, GuardPublicError):
+                except (CredentialVerificationUnavailable, TransportError) as exc:
+                    raise _venue_unavailable_error(exc, leg.exchange) from exc
+                except (PermissionError, GuardPublicError):
                     raise
                 except Exception as exc:
                     error = repr(exc)
-        except (CredentialVerificationUnavailable, TransportError) as exc:
-            raise _venue_unavailable_error(exc, leg.exchange) from exc
-        if error:
-            log.warning("venue setup rejected account_id=%s leg=%s: %s", account_id, leg.id, error)
-            raise GuardPublicError(next(
-                (code for code in (SETUP_ERROR_POSITION_MODE_MISMATCH, SETUP_ERROR_MARGIN_MODE_UNAVAILABLE)
-                 if str(error).startswith(f"{code}:")), "venue_setup_failed"), exchange=leg.exchange)
+                if error:
+                    log.warning("venue setup rejected account_id=%s leg=%s: %s", account_id, leg.id, error)
+                    raise GuardPublicError(next(
+                        (code for code in (SETUP_ERROR_POSITION_MODE_MISMATCH, SETUP_ERROR_MARGIN_MODE_UNAVAILABLE)
+                         if str(error).startswith(f"{code}:")), "venue_setup_failed"), exchange=leg.exchange)
 
     def _recheck_in_background(self, account_id: str) -> None:
         """Run the normal verification after a receipt or session refusal.
@@ -2100,10 +2137,10 @@ class ExecutionGuard:
         # can finish closing without holding up a new grant.
         await self.market_reader.retain([leg for row in rows if (leg := parse_leg(row)) is not None])
 
-    async def _verify_instrument(self, account_id, leg: LegKey) -> None:
+    async def _verify_instrument(self, account_id, leg: LegKey, *, opening=False) -> None:
         async with self.adapters.lease(account_id) as adapter:
             try:
-                meta = await read_instrument(adapter, leg)
+                meta = await read_instrument(adapter, leg, opening=opening)
             except TransportError as exc:
                 raise GuardPublicError("instrument_unverified") from exc
         if not isinstance(meta.quote_asset, str) or meta.quote_asset.upper() != leg.quote_asset:
@@ -2209,7 +2246,7 @@ class ExecutionGuard:
                     raise PermissionError("instrument does not belong to this exchange account")
             if self.verify_instruments:
                 for account_id, leg in legs:
-                    await self._verify_instrument(account_id, leg)
+                    await self._verify_instrument(account_id, leg, opening=open_params is not None)
             await self._ready_accounts(user_id, "create_grant", accounts.values(), verify=True,
                                        opening_legs=legs if open_params is not None else ())
             membership = self._deal_locks.hold(("market_legs", user_id)) if self.verify_instruments else nullcontext()
@@ -2826,6 +2863,7 @@ class ExecutionGuard:
         ``wait_feed`` lets a caller that holds no lock wait for a stream that
         reports position time to show the fills, before reading the venue.
         """
+        retry_watch = wait_feed and not fresh and leg.market == MARKET_PERP
         read_started = time.monotonic()
         state = await self.store.position_state(
             account_id=account_id, leg=leg, include_bot_qty=include_bot_qty,
@@ -2982,6 +3020,12 @@ class ExecutionGuard:
                     signed_qty=snapshot.signed_qty, published=waiting,
                     source_time_ms=snapshot.source_time_ms,
                 )
+                if version is None and retry_watch and snapshot.feed is not None and shown(snapshot):
+                    retried = await self._confirm_after_time_update(account_id, leg, state, snapshot, role)
+                    if retried is not None:
+                        version, confirmed_ms = retried
+                        snapshot = dataclasses.replace(snapshot, source_time_ms=confirmed_ms)
+                        proved = "time"
                 if version is None:
                     # The journal moved while reading, possibly due to an order.
                     # This snapshot cannot authorize a capped protective retry.
@@ -3004,6 +3048,37 @@ class ExecutionGuard:
                 venue_read_ms=round(venue_sec * 1000, 1),
             )
         return snapshot, state, {"overdue": overdue, "unresolved": _position_predates(snapshot, state["unpublishedTimeMs"])}
+
+    async def _confirm_after_time_update(
+        self, account_id: str, leg: LegKey, state: dict, snapshot: PositionSnapshot, role: str,
+    ) -> tuple[int, int] | None:
+        """Retry one journal conflict on the same live frame, without waiting or issuing a GET."""
+        updated = await self.store.position_state(account_id=account_id, leg=leg)
+        waiting = state["unpublishedAge"] is not None
+        clock = "unpublishedTimeMs" if waiting else "confirmedTimeMs"
+        if (updated["unresolved"] or updated["version"] != state["version"] + 1
+                or any(updated[k] != state[k] for k in ("confirmed", "unpublished", "unpublishedGross"))
+                or updated[clock] is None or (state[clock] is not None and updated[clock] <= state[clock])):
+            return None
+        # A changed feed generation, revision or quantity invalidates this read.
+        try:
+            stamp = await self.positions.feed_time(account_id, leg, snapshot)
+        except Exception as exc:
+            raise _account_read_error(exc, leg) from exc
+        if stamp is None or stamp < updated[clock]:
+            return None
+        version = updated["version"]
+        if waiting or snapshot.signed_qty != updated["confirmed"] or stamp != updated["confirmedTimeMs"]:
+            version = await self.store.confirm_position(
+                account_id=account_id, leg=leg, version=version, signed_qty=snapshot.signed_qty,
+                published=waiting, source_time_ms=stamp,
+            )
+        record_position_diagnostic(
+            logging.INFO, "position_confirmation_retry", exchange=diagnostic_name(leg.exchange),
+            symbol=diagnostic_symbol(leg.raw_symbol), role=role, pending=version is None,
+            previous_version=state["version"], version=version if version is not None else updated["version"],
+        )
+        return (version, stamp) if version is not None else None
 
     async def _confirmed_zeros(
         self, accounts, legs, roles, *, journal=None,
@@ -3067,26 +3142,26 @@ class ExecutionGuard:
         if known.fees and not known.needs_fill_time or not known.filled:
             return result_payload(known)
         recorded = known
-        leg = require_leg(attempt["request"].get("leg"), "attempt.leg")
+        request = attempt["request"]
+        leg = require_leg(request.get("leg"), "attempt.leg")
         async with self.adapters.lease(str(attempt["account_id"])) as adapter:
-            feed, order = tracked_private_order(adapter, leg, cid, known.exchange_order_id)
-            want_fees = not known.fees and order is not None and feed.protocol.carries_execution_fees
-            publish_time_first = want_fees and known.needs_fill_time
-            result = None
-            if order is not None and (want_fees or known.needs_fill_time):
-                result = await feed.wait_order(order, fees=want_fees and not publish_time_first,
-                                               fill_time=known.needs_fill_time)
-            if (result is None or (not result.fees and not known.fees and not publish_time_first)
-                    or (known.needs_fill_time and result.filled_at_ms is None)):
-                if (result is not None and known.needs_fill_time and result.filled_qty == known.filled_qty
-                        and result.exchange_order_id == known.exchange_order_id
-                        and result.client_order_id == known.client_order_id):
-                    # The stream and metadata endpoint can supply different
-                    # parts of the same already durable result.
-                    known = dataclasses.replace(known, filled_at_ms=result.filled_at_ms,
-                                                needs_fill_time=result.filled_at_ms is None)
-                with dispatch_scope(saved=attempt.get("dispatch")):
-                    request = attempt["request"]
+            with dispatch_scope(saved=attempt.get("dispatch"), attempt_id=attempt.get("id")):
+                feed, order = tracked_private_order(adapter, leg, cid, known.exchange_order_id, side=request["side"])
+                want_fees = not known.fees and order is not None and feed.protocol.carries_execution_fees
+                publish_time_first = want_fees and known.needs_fill_time
+                result = None
+                if order is not None and (want_fees or known.needs_fill_time):
+                    result = await feed.wait_order(order, fees=want_fees and not publish_time_first,
+                                                   fill_time=known.needs_fill_time)
+                if (result is None or (not result.fees and not known.fees and not publish_time_first)
+                        or (known.needs_fill_time and result.filled_at_ms is None)):
+                    if (result is not None and known.needs_fill_time and result.filled_qty == known.filled_qty
+                            and result.exchange_order_id == known.exchange_order_id
+                            and result.client_order_id == known.client_order_id):
+                        # The stream and metadata endpoint can supply different
+                        # parts of the same already durable result.
+                        known = dataclasses.replace(known, filled_at_ms=result.filled_at_ms,
+                                                    needs_fill_time=result.filled_at_ms is None)
                     result = await adapter.execution_fees(leg, known,
                         side=request["side"], planned_price=request["plannedPrice"],
                         created_at_ms=int(attempt["created_at"].timestamp() * 1000))
@@ -3262,7 +3337,7 @@ class ExecutionGuard:
                                                   account_id=p.account_id, digest=p.digest)
                 # A permission or margin update may arrive while the journal records the pair.
                 # Settle new attempts as unsent together before entering either adapter.
-                refusals = self._opening_refusals(prepared)
+                refusals = self._opening_refusals(prepared, admitted=True)
                 nonce_key = getattr(prepared[0].adapter, "nonce_key", None)
                 if (not refusals and len(prepared) == 2 and nonce_key is not None
                         and prepared[0].leg.exchange == prepared[1].leg.exchange
@@ -3352,8 +3427,27 @@ class ExecutionGuard:
                 return 'entry_price_outside_limit', age
         return None, None
 
-    @staticmethod
-    def _opening_refusals(orders: list[_Order]) -> dict[str, tuple[RejectClass, str | None]]:
+    def _validate_dispatch(self, order: _Order, *, pair_admitted: bool = False) -> None:
+        account_id, adapter, leg = order.account_id, order.adapter, order.leg
+        if reason := self._dispatch_unavailable(account_id, adapter):
+            raise NotSentError(reason)
+        opening = order.request["phase"] == "open"
+        feed = self.positions.feed(adapter, account_id, leg)
+        if feed is not None:
+            failure = feed.failure(leg)
+            if failure is not None and failure.reject_class is RejectClass.POSITION_MODE:
+                raise NotSentError(str(failure), reject_class=RejectClass.POSITION_MODE)
+            # An admitted pair tolerates a transient resync, but an explicit
+            # position refusal still blocks an opening until it is resolved.
+            if opening and (failure is not None or (not pair_admitted and not feed.usable(leg))):
+                raise NotSentError("private position stream is not synchronized",
+                                   reject_class=RejectClass.POSITION_STREAM)
+        # Both legs check together at the shared budget. A single top-up can
+        # still be stopped after its nonce checkpoint, right up to the POST.
+        if opening and not pair_admitted:
+            order.validate_opening()
+
+    def _opening_refusals(self, orders: list[_Order], *, admitted: bool = False) -> dict[str, tuple[RejectClass, str | None]]:
         refused: dict[str, tuple[RejectClass, str | None]] = {}
         for order in orders:
             if order.request["phase"] != "open":
@@ -3363,6 +3457,16 @@ class ExecutionGuard:
                 reason = check(order.leg, order.margin)
             if reason is not None:
                 refused[order.client_order_id] = (RejectClass.PERMISSION, reason)
+                continue
+            try:
+                # Admission must decide a revoked account before a retired
+                # route can turn that refusal into a temporary transport error.
+                if admitted:
+                    self._validate_dispatch(order)
+                else:
+                    order.validate_opening()
+            except NotSentError as exc:
+                refused[order.client_order_id] = (exc.reject_class, str(exc))
         if refused:
             for order in orders:
                 refused.setdefault(order.client_order_id, (RejectClass.COMPANION_NOT_ADMITTED, None))
@@ -3569,12 +3673,12 @@ class ExecutionGuard:
                     return budget_wait(exc) or refusal(RejectClass.FEE_CHANGED, "account commission is not ready")
                 if expected_fee is None or fee != expected_fee:
                     return refusal(RejectClass.FEE_CHANGED, "account commission changed before admission")
-            # Renewal can reconfirm an order parameter. Account setup and
-            # close orders still use the venue's current position.
-            margin = _leg_margin(order, supplied_role) if phase == "open" and order is not None else None
-            if margin is not None and (str(order["id"]) == str(order["order_id"])
-                                       or requires_order_leverage(leg.exchange, margin.mode)):
-                command.margin = margin
+            # Editing limits preserves the approved mode for entries from flat,
+            # including a new cycle. A top-up uses the live position's mode.
+            if order is not None and (margin := _leg_margin(order, leg_role)) is not None:
+                if (order["id"] == order["order_id"] or requires_order_leverage(leg.exchange, margin.mode)
+                        or (facts["keeps_original_setup"] and grant["position_ledger"][leg_role]["qty"] == 0)):
+                    command.margin = margin
             if (prepare_submission := getattr(adapter, "prepare_submission", None)) is not None:
                 remaining = self.guard_settings.request_timeout_sec
                 if (deadline := command_deadline()) is not None:
@@ -3690,22 +3794,7 @@ class ExecutionGuard:
         sent_ms = None
 
         def validate_dispatch():
-            if reason := self._dispatch_unavailable(account_id, adapter):
-                raise NotSentError(reason)
-            feed = self.positions.feed(adapter, account_id, leg)
-            if feed is None:
-                return
-            failure = feed.failure(leg)
-            if failure is not None and failure.reject_class is RejectClass.POSITION_MODE:
-                raise NotSentError(str(failure), reject_class=RejectClass.POSITION_MODE)
-            # An admitted pair tolerates a transient resync, but an explicit
-            # position refusal still blocks an opening until it is resolved.
-            if phase == "open" and (
-                failure is not None
-                or ((pair_budget is None or not pair_budget.admitted) and not feed.usable(leg))
-            ):
-                raise NotSentError("private position stream is not synchronized",
-                                   reject_class=RejectClass.POSITION_STREAM)
+            self._validate_dispatch(prepared, pair_admitted=pair_budget is not None and pair_budget.admitted)
 
         try:
             # No await between these checks and entering the adapter.
@@ -3797,11 +3886,7 @@ class ExecutionGuard:
                 adapter, leg, dispatched, result, placement_started_at=placement_started_at,
             )
         # Keep the receipt if the caller stops waiting after the venue answered.
-        response = await finish_cleanup(self.store.finish_attempt(
-            client_order_id=client_order_id,
-            response=result_payload(result),
-            unknown=result.unknown,
-        ))
+        response = await self._finish_order(adapter, leg, dispatched, result)
         with diagnostic_output():
             telemetry.outcome(response, side=side, planned=planned_price, sent=sent_ms, started=admission_started_at)
         if (
@@ -3810,6 +3895,13 @@ class ExecutionGuard:
         ):
             self._recheck_in_background(account_id)
         return response
+
+    async def _finish_order(self, adapter, leg: LegKey, attempt, result: ExecutionResult) -> dict:
+        """Placement and recovery publish the same fill evidence to the active watch."""
+        _record_entry(adapter, leg, attempt["request"], result)
+        return await finish_cleanup(self.store.finish_attempt(
+            client_order_id=attempt["client_order_id"], response=result_payload(result), unknown=result.unknown,
+        ))
 
     @staticmethod
     def _assert_attempt_identity(
@@ -3878,18 +3970,17 @@ class ExecutionGuard:
             # owner acknowledgement nor evidence that nothing was executed.
             known = parse_result(saved) if saved else None
             leg = require_leg(attempt["request"].get("leg"), "attempt.leg")
+            adapter = self.adapters.current(str(attempt["account_id"]))
             with dispatch_scope(saved=attempt.get("dispatch"), attempt_id=attempt.get("id")):
                 cached = cached_order_result(
-                    self.adapters.current(str(attempt["account_id"])), leg,
-                    float(attempt["request"]["qty"]), client_order_id,
+                    adapter, leg, float(attempt["request"]["qty"]), client_order_id,
                     **_attempt_fingerprint(attempt),
                 )
             if cached is not None:
                 result = canonicalize_execution_result(preserve_execution_evidence(known, cached),
                     requested_qty=float(attempt["request"]["qty"]),
                     client_order_id=client_order_id, base_asset=leg.base_asset)
-                return await finish_cleanup(self.store.finish_attempt(client_order_id=client_order_id,
-                    response=result_payload(result), unknown=result.unknown))
+                return await self._finish_order(adapter, leg, attempt, result)
             return dict(saved) if saved else result_payload(ExecutionResult(
                 0, None, requested_qty=attempt["request"]["qty"],
                 client_order_id=client_order_id, unknown=True))
@@ -3928,8 +4019,7 @@ class ExecutionGuard:
                     automatic=automatic, deadline=deadline)
                 # Publish before lease cleanup can wait on retired transports.
                 # The lookup deadline must not abandon an observed result.
-                return await finish_cleanup(self.store.finish_attempt(client_order_id=client_order_id,
-                    response=result_payload(result), unknown=result.unknown))
+                return await self._finish_order(adapter, leg, attempt, result)
         except TimeoutError:
             return await finish_cleanup(settle_interrupted())
         except (Exception, asyncio.CancelledError):
@@ -3972,6 +4062,7 @@ class ExecutionGuard:
             # as UNKNOWN without leaving an intermediate dispatch claim.
             if known is None or known.ambiguous_order_id:
                 return
+            _record_entry(adapter, leg, request, known)
             response = result_payload(known)
             if response != saved_response:
                 saved_response = await finish_cleanup(self.store.finish_attempt(
