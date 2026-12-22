@@ -6,6 +6,7 @@ import secrets
 import time
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from pathlib import Path
 from uuid import uuid4
 
 from executor import telemetry
@@ -52,7 +53,7 @@ class OwnerControl:
     REMOTE_CONTROL = frozenset({"describe", "list_accounts", "egress_status", "create_grant",
                                 "placement_idle", "check_connection", "send_placement_code"})
 
-    def __init__(self, guard, *, owner_id, engine_enabled=True):
+    def __init__(self, guard, *, owner_id, engine_enabled=True, update_timer: Path | None = None):
         if type(owner_id) is not int or owner_id <= 0:
             raise ValueError("executor requires one owner")
         self.guard, self.owner_id = guard, owner_id
@@ -60,6 +61,9 @@ class OwnerControl:
         # Spreadex may connect only while this is set. Only the owner changes it.
         self.engine_enabled = asyncio.Event()
         self._connection_lock = asyncio.Lock()
+        self._update_timer = update_timer
+        self._update_until = 0.0
+        self._active_changes = 0
         self.connection_token = secrets.token_hex(8)
         if engine_enabled:
             self.engine_enabled.set()
@@ -73,30 +77,84 @@ class OwnerControl:
     def connected(self) -> bool:
         return self.channel is not None and not self.channel.closed
 
+    @property
+    def auto_update(self) -> bool | None:
+        # Only the signed host installer can publish the timer marker. The
+        # owner controls a separate, empty opt-in file in the persistent volume.
+        if self._update_timer is None or not self._update_timer.is_file():
+            return None
+        return (self.guard.guard_settings.key_directory / "auto-update").is_file()
+
+    def set_auto_update(self, enabled: bool) -> None:
+        if self.auto_update is None or time.monotonic() < self._update_until:
+            raise GuardPublicError("executor_busy")
+        path = self.guard.guard_settings.key_directory / "auto-update"
+        if enabled:
+            path.touch(mode=0o600)
+        else:
+            path.unlink(missing_ok=True)
+
+    def _update_idle(self) -> bool:
+        now = time.monotonic()
+        return (not self._active_changes and not self._connection_lock.locked() and now >= self._update_until
+                and not any(request.applying or request.expires_at > now for request in self._leverage_requests.values())
+                and self.auto_update is True)
+
+    async def _prepare_update(self) -> int:
+        """Return the local restart window in nanoseconds, or zero if busy."""
+        # Engine sees multi-portion operations. The local executor also sees
+        # work still finishing on a previous connection and bot confirmations.
+        if not self._update_idle():
+            return 0
+        channel = self.channel
+        window = self.guard.guard_settings.request_timeout_sec
+        if self.connected:
+            # The hub allows one command lifetime for this round trip and
+            # reserves another for Compose. Never act on a delayed reply.
+            window = channel.frame_ttl
+            deadline = time.monotonic() + window
+            try:
+                async with asyncio.timeout(window):
+                    reply = await channel.call("maintenance", "prepare_update", {})
+            except (TimeoutError, ConnectionError):
+                return 0
+            if (reply.get("ok") is not True or reply.get("result") is not True
+                    or channel is not self.channel or channel.closed or not self._update_idle()
+                    or time.monotonic() >= deadline):
+                return 0
+        elif self.engine_enabled.is_set() and not self._offline_restart_allowed:
+            # Only a confirmed signed protocol upgrade makes the old session
+            # unusable. A network outage alone never grants permission.
+            return 0
+        # Fence reconnects until Compose stops us. A crashed installer must not
+        # leave a running executor permanently paused.
+        self._update_until = time.monotonic() + window
+        return int(window * 1_000_000_000)
+
     def on_connect(self, channel):
         self.channel = channel
         self._reset_update_notice()
 
     def _reset_update_notice(self):
         self._update_required_since: float | None = None
-        self._update_confirmed = False
+        self._offline_restart_allowed = False
         self.update_notified = False
 
     def on_connection_error(self, reason: str):
-        # A network error interrupts the grace period, not the outage.
         if reason != "update_required" or not self.engine_enabled.is_set():
             self._update_required_since = None
-            self._update_confirmed = False
+            self._offline_restart_allowed = False
             return
-        # Only a signed reply after the grace period can trigger a notice.
+        # The first signed rejection is enough to notify the owner. Only an
+        # unattended restart without a session needs a later confirmation.
         now = time.monotonic()
         if self._update_required_since is None:
             self._update_required_since = now
-        self._update_confirmed = now - self._update_required_since >= CONNECTION_NOTICE_DELAY_SEC
+        self._offline_restart_allowed = now - self._update_required_since >= CONNECTION_NOTICE_DELAY_SEC
 
     @property
     def update_notice_due(self) -> bool:
-        return self._update_confirmed and not self.update_notified
+        return self._update_required_since is not None and not self.update_notified
 
     async def on_disconnect(self):
         if self.engine_enabled.is_set():
@@ -186,6 +244,8 @@ class OwnerControl:
     async def remote(self, domain, method, payload):
         if not self.engine_enabled.is_set():
             raise PermissionError("the owner disconnected Spreadex")
+        if time.monotonic() < self._update_until:
+            raise GuardPublicError("capacity_exhausted")
         self._check_owner(payload)
         if domain == "control":
             if method not in self.REMOTE_CONTROL:
@@ -223,8 +283,17 @@ class OwnerControl:
             return await self.guard.watch(method, {**payload, "userId": self.owner_id})
         if domain != "execution":
             raise GuardProtocolError("unknown executor domain")
-        if method == "set_leverage":
-            return await self._request_leverage(payload)
+        if method in ("place_portion", "set_leverage"):
+            self._active_changes += 1
+            try:
+                if method == "set_leverage":
+                    return await self._request_leverage(payload)
+                scope = parse_scope(payload.get("scope"))
+                orders = portion_orders(payload.get("orders"))
+                await self.approved(scope, position_only=is_closing_portion(orders))
+                return await self.guard._place_portion(scope, orders, verify_opening_market=True)
+            finally:
+                self._active_changes -= 1
         if method == "margin_settings":
             scope = parse_scope(payload.get("scope"))
             await self.approved(scope, position_only=True)
@@ -251,11 +320,6 @@ class OwnerControl:
                         raise PermissionError("foreign position subscription")
                     yield change
             return await self.guard.execute(method, {**payload, "changes": checked()})
-        if method == "place_portion":
-            scope = parse_scope(payload.get("scope"))
-            orders = portion_orders(payload.get("orders"))
-            await self.approved(scope, position_only=is_closing_portion(orders))
-            return await self.guard._place_portion(scope, orders, verify_opening_market=True)
         # Retiring an authority and reading/acknowledging recorded facts do not
         # grant new orders. They also work before an imported grant is approved.
         # An acknowledgement with roles also reads venue positions, like a watch.
@@ -329,6 +393,9 @@ class OwnerControl:
             raise GuardPublicError("executor_confirmation_unavailable")
         deal_id = request.scope.deal_id
         request.applying = True
+        # Disconnecting invalidates confirmations immediately, even if the
+        # exchange has not yet answered an already approved change.
+        self._active_changes += 1
         try:
             if not approved:
                 return None
@@ -344,6 +411,7 @@ class OwnerControl:
             request.outcome = exc
             raise
         finally:
+            self._active_changes -= 1
             if self._leverage_requests.get(deal_id) is request:
                 del self._leverage_requests[deal_id]
 
@@ -368,6 +436,8 @@ class OwnerControl:
         await self.guard.store.set_owner_language(user_id=self.owner_id, language=language)
 
     async def local(self, method, payload):
+        if method == "prepare_update":
+            return await self._prepare_update()
         if method == "status":
             return await self.status()
         if method == "set_engine_enabled":

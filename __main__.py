@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import getpass
 import hashlib
 import ipaddress
 import json
@@ -12,7 +11,6 @@ import secrets
 import signal
 import ssl
 import sys
-import warnings
 from contextlib import AsyncExitStack, contextmanager
 from functools import partial
 from pathlib import Path
@@ -20,6 +18,7 @@ from pathlib import Path
 from executor.common.environment import load_executor_env
 from executor.common.private_file import open_private_file, publish_private_file
 from executor.models import exchange_name
+from executor.secret_input import read_secret
 
 
 async def initialize(args):
@@ -142,7 +141,9 @@ async def run():
             keyring=KeyRing.load(settings.key_directory, settings.active_key_id),
             market_reader=quotes, catalogs=quotes.catalogs, verify_instruments=True)
         cleanup.push_async_callback(guard.close)
-        owner = OwnerControl(guard, owner_id=owner_id, engine_enabled=row["engine_enabled"])
+        updates = {"1": True, "": False}.get(os.environ.get("EXECUTOR_RELEASE_UPDATES"))
+        timer = Path(update_marker).with_name("timer") if updates and update_marker else None
+        owner = OwnerControl(guard, owner_id=owner_id, engine_enabled=row["engine_enabled"], update_timer=timer)
 
         async def maintenance():
             while True:
@@ -153,7 +154,6 @@ async def run():
 
         # Compose explicitly sets an empty flag for source builds. An image alone
         # cannot identify the host's update command when the flag is missing.
-        updates = {"1": True, "": False}.get(os.environ.get("EXECUTOR_RELEASE_UPDATES"))
         bot = OwnerBot(owner, os.environ["EXECUTOR_TELEGRAM_TOKEN"], release_updates=updates)
         owner.send_placement_code = bot.send_placement_code
         owner.send_leverage_request = bot.send_leverage_request
@@ -221,6 +221,12 @@ async def operator(args):
         return
     # The service records each request. Keep the terminal for operator messages.
     client = UnixGuardClient(settings.control_socket, settings.request_timeout_sec, record_timings=False)
+    if args.action == "prepare-update":
+        window_ns = await client.call("prepare_update")
+        if type(window_ns) is not int or window_ns <= 0:
+            raise SystemExit(75)  # EX_TEMPFAIL: systemd retries when the owner is idle.
+        print(window_ns)
+        return
     if args.action == "health":
         if await client.call("health") != dict(status="ok"):
             raise RuntimeError("executor is not ready")
@@ -566,35 +572,6 @@ async def _check_account(client, method, payload, *, interactive=True):
             raise SystemExit(_ACCOUNT_CHECK_UNKNOWN) from None
 
 
-def _read_multiline_secret(label: str, max_length: int) -> str:
-    import termios
-    import tty
-
-    fd = sys.stdin.fileno()
-    previous = termios.tcgetattr(fd)
-    lines, length = [], 0
-    at_line_start = True
-    try:
-        # Disable echo and the canonical line limit. Copied cookie headers can
-        # be longer than a terminal's canonical input buffer.
-        tty.setcbreak(fd, termios.TCSAFLUSH)
-        print(f"{label} (hidden): paste, then press Enter on an empty line.", file=sys.stderr, flush=True)
-        # Keep echo off until the end of the paste, even after hitting the size limit.
-        while chunk := sys.stdin.readline(max_length + 2):
-            if at_line_start and chunk == "\n":
-                break
-            at_line_start = chunk.endswith("\n")
-            length += len(chunk)
-            if length <= max_length + 1:
-                lines.append(chunk)
-        if length > max_length + 1:
-            raise ValueError(f"credential field {label} is too long")
-    finally:
-        termios.tcsetattr(fd, termios.TCSAFLUSH, previous)
-        print(file=sys.stderr)
-    return "".join(lines).strip()
-
-
 @contextmanager
 def _prompt_interrupt():
     # While reading the terminal, the event loop cannot act on cancellation.
@@ -629,17 +606,11 @@ def prompt_credentials(exchange):
               file=sys.stderr)
     values = {}
     try:
-        with _prompt_interrupt(), warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
+        with _prompt_interrupt():
             for field in spec.fields:
-                if field.multiline:
-                    values[field.name] = _read_multiline_secret(field.label, field.max_length)
-                else:
-                    # getpass disables echo before displaying the invitation to paste.
-                    hint = "" if values else "All credential input is hidden. Paste each value and press Enter.\n"
-                    values[field.name] = getpass.getpass(f"{hint}{field.label}: ").strip() or field.default or ""
-    except getpass.GetPassWarning as exc:
-        raise RuntimeError("This terminal cannot hide input. Use --file with a private JSON file.") from exc
+                hint = " Press Enter on an empty line to finish." if field.multiline else ""
+                value = read_secret(f"{field.label}:{hint} ", max_length=field.max_length, multiline=field.multiline)
+                values[field.name] = value or field.default or ""
     except UnicodeDecodeError:
         raise ValueError(f"Could not read {field.label}. Paste it again.") from None
     return spec.normalize(values).values
@@ -651,7 +622,8 @@ def main():
     parser = argparse.ArgumentParser(description="Standalone exchange executor")
     parser.add_argument("--env-file")
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("run", "status", "enable", "disable", "key-check", "accounts", "migrate", "update-check"):
+    for name in ("run", "status", "enable", "disable", "key-check", "accounts", "migrate", "update-check",
+                 "prepare-update"):
         commands.add_parser(name)
     health = commands.add_parser("health")
     health.add_argument("--connected", action="store_true")

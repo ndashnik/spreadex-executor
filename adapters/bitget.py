@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any
 
 from executor.adapters.credentials import TradingCredentials
 from executor.adapters.dispatch import submit_request
-from executor.adapters.private import private_order_result
+from executor.adapters.private import PrivateFeed, market_feed, private_order_result
 from executor.adapters.quant import (
     confirmed_fees,
     fills_cover_quantity,
@@ -162,35 +162,24 @@ def _refusal_class(body: Any) -> RejectClass | None:
     return classify(body.get("code"), str(body.get("msg") or ""))
 
 
-def _active_margin_position(rows: Any) -> dict | None:
-    if not isinstance(rows, list):
-        return None
-    active = []
+def _active_margin_position(rows: list, leg: LegKey) -> dict | None:
+    active = None
     for row in rows:
-        if not isinstance(row, dict):
-            raise TransportError('bitget position margin mode is unreadable')
-        qty = parse_nonnegative_quantity(row.get('total', 0))
+        if not isinstance(row, dict) or row.get("symbol") != leg.raw_symbol:
+            raise TransportError("bitget position symbol is unconfirmed")
+        qty = parse_nonnegative_quantity(row.get("total"))
         if qty is None:
             raise TransportError('bitget position quantity is unreadable')
         if qty > 0:
-            active.append(row)
-    if not active:
-        return None
-    if len(active) != 1:
-        raise TransportError('bitget position margin mode is ambiguous')
-    return active[0]
-
-
-def _position_margin_mode(rows: Any) -> str | None:
-    """Margin mode of the one open position, when the venue reports one."""
-    row = _active_margin_position(rows)
-    mode = str(row.get('marginMode') or '').lower() if row is not None else None
-    return mode if mode in {'crossed', 'isolated'} else None
+            if active is not None:
+                raise TransportError('bitget position margin mode is ambiguous')
+            active = row
+    return active
 
 
 def _isolated_position_side(rows: list, leg: LegKey) -> str:
-    row = _active_margin_position(rows)
-    if (row is None or row.get("symbol") != leg.raw_symbol or row.get("marginMode") != "isolated"
+    row = _active_margin_position(rows, leg)
+    if (row is None or row.get("marginMode") != "isolated"
             or row.get("holdMode", row.get("posMode")) != _ONE_WAY):
         raise TransportError("bitget isolated position changed before leverage update")
     side = row.get("posSide", row.get("holdSide"))
@@ -211,6 +200,7 @@ class _ClassicApi:
     """Classic account: split /spot and /mix endpoint families."""
 
     mode = MODE_CLASSIC
+    position_path = "/api/v2/mix/position/single-position"
     fill_field = "baseVolume"
     opening_refusal = None
 
@@ -263,18 +253,8 @@ class _ClassicApi:
 
     async def position(self, leg: LegKey) -> PositionSnapshot:
         if leg.market == MARKET_PERP:
-            status, body = await self._rest.signed(
-                "GET", "/api/v2/mix/position/single-position",
-                {"symbol": leg.raw_symbol, "productType": _PRODUCT_TYPE,
-                 "marginCoin": leg.quote_asset},
-            )
-            rows = body.get("data") if isinstance(body, dict) else None
-            if not _ok(status, body) or not isinstance(rows, list):
-                raise TransportError(f"bitget position query failed: HTTP {status}",
-                                     reject_class=_refusal_class(body))
-            return _one_position(rows, qty_field="total", side_field="holdSide",
-                                 entry_field="openPriceAvg", endpoint="/api/v2/mix/position/single-position",
-                                 http_status=status)
+            return _one_position(await self.position_rows(leg), leg, side_field="holdSide",
+                                 entry_field="openPriceAvg", endpoint=self.position_path)
         status, body = await self._rest.signed(
             "GET", "/api/v2/spot/account/assets", {"coin": leg.base_asset})
         rows = body.get("data") if isinstance(body, dict) else None
@@ -286,24 +266,22 @@ class _ClassicApi:
         total = add_qty(add_qty(available, float(row.get("frozen") or 0.0)), float(row.get("locked") or 0.0))
         return PositionSnapshot(total, None, available)
 
-    async def position_margin_mode(self, leg: LegKey) -> str | None:
-        return _position_margin_mode(await self.margin_rows(leg))
-
-    async def margin_rows(self, leg: LegKey) -> list:
+    async def position_rows(self, leg: LegKey) -> list:
         status, body = await self._rest.signed(
-            "GET", "/api/v2/mix/position/single-position",
+            "GET", self.position_path,
             {"symbol": leg.raw_symbol, "productType": _PRODUCT_TYPE,
              "marginCoin": leg.quote_asset})
         rows = body.get("data") if _ok(status, body) else None
         if not isinstance(rows, list):
-            raise TransportError("bitget classic margin position is unconfirmed")
+            raise TransportError(f"bitget position query failed: HTTP {status}",
+                                 reject_class=_refusal_class(body))
         return rows
 
     async def set_leverage(self, leg: LegKey, leverage: int, *, mode: str) -> None:
         body = {"symbol": leg.raw_symbol, "productType": _PRODUCT_TYPE,
                 "marginCoin": leg.quote_asset, "leverage": str(leverage)}
         if mode == "isolated":
-            body["holdSide"] = _isolated_position_side(await self.margin_rows(leg), leg)
+            body["holdSide"] = _isolated_position_side(await self.position_rows(leg), leg)
         status, response = await self._rest.signed("POST", "/api/v2/mix/account/set-leverage", body=body)
         if not _ok(status, response):
             raise TransportError("bitget classic leverage change was refused")
@@ -432,6 +410,7 @@ class _UnifiedApi:
     """Unified (UTA) account: one endpoint family, markets select by `category`."""
 
     mode = MODE_UNIFIED
+    position_path = "/api/v3/position/current-position"
     fill_field = "cumExecQty"
 
     def __init__(self, rest: BitgetRest) -> None:
@@ -484,18 +463,8 @@ class _UnifiedApi:
 
     async def position(self, leg: LegKey) -> PositionSnapshot:
         if leg.market == MARKET_PERP:
-            status, body = await self._rest.signed(
-                "GET", "/api/v3/position/current-position", {"category": _PRODUCT_TYPE,
-                                                             "symbol": leg.raw_symbol})
-            if not _ok(status, body):
-                raise TransportError(f"bitget position query failed: HTTP {status}",
-                                     reject_class=_refusal_class(body))
-            rows = _position_rows(body)
-            if rows is None:
-                raise TransportError("bitget returned an unreadable position list")
-            return _one_position(rows, qty_field="total", side_field="posSide",
-                                 entry_field="avgPrice", endpoint="/api/v3/position/current-position",
-                                 http_status=status)
+            return _one_position(await self.position_rows(leg), leg, side_field="posSide",
+                                 entry_field="avgPrice", endpoint=self.position_path)
         # A unified account has no spot "position" endpoint (category=SPOT is
         # rejected outright): the holding is the coin row of the single wallet.
         status, body = await self._rest.signed("GET", "/api/v3/account/assets")
@@ -512,22 +481,20 @@ class _UnifiedApi:
             add_qty(available, float(row.get("locked") or 0.0)))
         return PositionSnapshot(total, None, available)
 
-    async def position_margin_mode(self, leg: LegKey) -> str | None:
-        return _position_margin_mode(await self.margin_rows(leg))
-
-    async def margin_rows(self, leg: LegKey) -> list:
+    async def position_rows(self, leg: LegKey) -> list:
         status, body = await self._rest.signed(
-            "GET", "/api/v3/position/current-position",
+            "GET", self.position_path,
             {"category": _PRODUCT_TYPE, "symbol": leg.raw_symbol})
         rows = _position_rows(body) if _ok(status, body) else None
         if rows is None:
-            raise TransportError("bitget unified margin position is unconfirmed")
+            raise TransportError(f"bitget position query failed: HTTP {status}",
+                                 reject_class=_refusal_class(body))
         return rows
 
     async def set_leverage(self, leg: LegKey, leverage: int, *, mode: str, initial: bool = False) -> None:
         sides: tuple[str | None, ...] = (None,)
         if mode == "isolated":
-            sides = ("long", "short") if initial else (_isolated_position_side(await self.margin_rows(leg), leg),)
+            sides = ("long", "short") if initial else (_isolated_position_side(await self.position_rows(leg), leg),)
         for side in sides:
             body = {"category": _PRODUCT_TYPE, "symbol": leg.raw_symbol, "marginMode": mode, "leverage": str(leverage)}
             if side is not None:
@@ -642,36 +609,33 @@ def _position_rows(body: Any) -> list | None:
     """`data.list` of a unified position read; None when the envelope is not
     the shape we can read (an empty account answers `list: null`)."""
     data = body.get("data") if isinstance(body, dict) else None
-    rows = data.get("list") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or "list" not in data:
+        return None
+    rows = data["list"]
     if rows is None:
-        return [] if isinstance(data, dict) else None
+        return []
     return rows if isinstance(rows, list) else None
 
 
-def _one_position(rows: list, *, qty_field: str, side_field: str,
-                  entry_field: str, endpoint: str | None = None, http_status: int | None = None) -> PositionSnapshot:
+def _one_position(rows: list, leg: LegKey, *, side_field: str, entry_field: str, endpoint: str) -> PositionSnapshot:
     """Collapse a venue position list onto the single one-way leg we own."""
-    positions: list[tuple[float, float | None, object]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if row.get("posMode") == "hedge_mode" or row.get("holdMode") == "hedge_mode":
-            raise position_mode_error("bitget hedge-mode position requires one-way mode", rows=rows,
-                                      endpoint=endpoint, http_status=http_status)
-        qty = float(row.get(qty_field) or 0.0)
-        if qty <= 0.0:
-            continue
-        side = str(row.get(side_field) or "").lower()
-        if side not in {"long", "short"}:
-            raise TransportError("bitget returned an ambiguous position side")
-        entry = float(row.get(entry_field) or 0.0)
-        positions.append((qty if side == "long" else -qty, entry if entry > 0.0 else None, row.get("liquidationPrice")))
-    if len(positions) > 1:
-        raise TransportError("bitget hedge-mode positions cannot be adopted as one leg")
-    if not positions:
+    if any(isinstance(row, dict) and "hedge_mode" in (row.get("posMode"), row.get("holdMode")) for row in rows):
+        raise position_mode_error("bitget hedge-mode position requires one-way mode", rows=rows,
+                                  endpoint=endpoint, http_status=200)
+    row = _active_margin_position(rows, leg)
+    if row is None:
         return PositionSnapshot(0.0, None)
-    qty, entry, liquidation = positions[0]
-    return PositionSnapshot(qty, entry, liquidation_price=parse_liquidation_price(liquidation))
+    side = str(row.get(side_field) or "").lower()
+    if side not in {"long", "short"}:
+        raise TransportError("bitget returned an ambiguous position side")
+    qty, entry = float(row["total"]), parse_nonnegative_quantity(row.get(entry_field) or 0.0)
+    if entry is None:
+        raise TransportError("bitget position entry price is unreadable")
+    return PositionSnapshot(
+        qty if side == "long" else -qty, entry if entry > 0.0 else None,
+        liquidation_price=parse_liquidation_price(row.get("liquidationPrice")),
+        order_margin_mode=row.get("marginMode"),
+    )
 
 
 def _leverage_gap(settings: dict, leg: LegKey, margin_mode: str,
@@ -795,11 +759,11 @@ class BitgetAdapter:
 
     async def read_margin(self, leg: LegKey) -> LegMargin | None:
         api = await self._dialect()
-        row = _active_margin_position(await api.margin_rows(leg))
+        row = _active_margin_position(await api.position_rows(leg), leg)
         if row is None:
             return None
         mode = row.get("marginMode")
-        if (row.get("symbol") != leg.raw_symbol or mode not in {"crossed", "isolated"}
+        if (mode not in {"crossed", "isolated"}
                 or row.get("posMode", row.get("holdMode")) != _ONE_WAY):
             raise TransportError("bitget leverage requires a confirmed one-way margin position")
         return LegMargin("cross" if mode == "crossed" else mode, parse_leverage(row.get("leverage")))
@@ -845,14 +809,22 @@ class BitgetAdapter:
             return f"venue unreachable during setup: {exc}"
         return await api.prepare(leg, wire_mode, leverage)
 
+    @staticmethod
+    def _confirmed_margin_mode(feed: PrivateFeed | None, api, leg: LegKey) -> str | None:
+        if feed is None or getattr(feed.protocol, "api", None) is not api:
+            return None
+        current = feed.confirmed_position(leg)
+        if current is not None and current.signed_qty and current.order_margin_mode in ("isolated", "crossed"):
+            return current.order_margin_mode
+
     async def _order_margin_mode(self, api, leg: LegKey, margin: LegMargin | None) -> str:
         """Use the instruction's explicit mode or the current perp position's bucket."""
         if leg.market != MARKET_PERP:
             return "crossed"
         if margin is not None:
             return "isolated" if margin.mode == "isolated" else "crossed"
-        mode = await api.position_margin_mode(leg)
-        if mode not in {'crossed', 'isolated'}:
+        mode = (await api.position(leg)).order_margin_mode
+        if mode not in ("crossed", "isolated"):
             raise TransportError('bitget position margin mode is not confirmed')
         return mode
 
@@ -872,8 +844,8 @@ class BitgetAdapter:
         self, leg: LegKey, side: str, qty: float, planned_price: float, *,
         client_order_id: str | None, reduce_only: bool, margin: LegMargin | None = None,
     ) -> Callable[[], Awaitable[ExecutionResult]] | ExecutionResult | None:
-        # A close reads its own position at dispatch; its read must not hold up
-        # a companion reduction. OPEN settles both preparations before admission.
+        # Resolve the close mode at dispatch so an unsynchronized position's
+        # REST read cannot hold up a companion reduction.
         if reduce_only:
             return None
         return await self._prepare_market_order(leg, side, qty, planned_price, client_order_id, False, margin)
@@ -929,25 +901,43 @@ class BitgetAdapter:
         else:
             wire_qty = base_qty_wire
         requested = float(base_qty_wire)
+        inferred = leg.market == MARKET_PERP and margin is None
+        feed = market_feed(self, "account") if inferred else None
+        confirmed = self._confirmed_margin_mode(feed, api, leg)
+        token = feed.read_token(leg) if feed is not None and confirmed is None else None
         try:
-            margin_mode = await self._order_margin_mode(api, leg, margin)
+            margin_mode = confirmed or await self._order_margin_mode(api, leg, margin)
         except NotSentError as exc:
             return exc.refusal(client_order_id)
         except TransportError as exc:
             return ExecutionResult.rejected(
                 RejectClass.POSITION_PENDING, f"margin mode unreadable: {exc}", client_order_id)
         path, body = api.place(leg, side, wire_qty, client_order_id, reduce_only, margin_mode)
-        return partial(self._submit_order, api, leg, requested, client_order_id, path, body, reduce_only=reduce_only)
 
-    async def _submit_order(self, api, leg: LegKey, requested: float, client_order_id: str | None,
-                            path: str, body: dict, *, reduce_only: bool) -> ExecutionResult:
         def validate_api():
             if self._api is not api:
                 raise NotSentError("Bitget account type changed before order submission",
                                    reject_class=RejectClass.QUOTE_CHANGED)
             if not reduce_only and api.opening_refusal is not None:
                 raise NotSentError(api.opening_refusal, reject_class=RejectClass.PERMISSION)
+            if inferred:
+                live = market_feed(self, "account")
+                current = self._confirmed_margin_mode(live, api, leg)
+                if current == margin_mode:
+                    return
+                # A native GET has no position timestamp. Only trust it while
+                # the watch it started on is still unchanged.
+                if current is None and live is feed and (
+                    feed is None or (token is not None and feed.read_is_current(leg, token))
+                ):
+                    return
+                raise NotSentError("Bitget position margin mode changed before order submission",
+                                   reject_class=RejectClass.POSITION_PENDING)
 
+        return partial(self._submit_order, api, leg, requested, client_order_id, path, body, validate_api)
+
+    async def _submit_order(self, api, leg: LegKey, requested: float, client_order_id: str | None,
+                            path: str, body: dict, validate_api: Callable[[], None]) -> ExecutionResult:
         try:
             reply = await submit_request(self._rest.signed, "POST", path, body=body, validate=validate_api)
             status, resp = reply

@@ -30,6 +30,9 @@ from executor.settings import grvt_network
 
 # A bounded envelope for position snapshots and batched subscription events.
 MAX_FRAME_BYTES = 1024 * 1024
+# A personal executor speaks for one user. Checking a frame occupies the event
+# loop that trades for everyone, so its frames are smaller.
+PERSONAL_FRAME_BYTES = 256 * 1024
 ACCOUNT_LABEL_MAX_LENGTH = 80
 # Signed, one-way performance samples share the authenticated channel.
 PROTOCOL_VERSION = 33
@@ -83,7 +86,8 @@ class GuardPublicError(ValueError):
 
 
 def canonical_json(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    """The one encoding of the protocol. JSON has no NaN or Infinity, so neither does a frame."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
 
 
 def request_hash(value: Mapping[str, object]) -> str:
@@ -124,6 +128,10 @@ def execution_context(value: object, phase: str) -> dict:
                 or key == "target" and (not any(raw) or opening and not all(raw))):
             raise GuardProtocolError("execution metrics context is invalid")
     return result
+
+
+def frame_limit(owner_id: int) -> int:
+    return MAX_FRAME_BYTES if owner_id == HOSTED_IDENTITY else PERSONAL_FRAME_BYTES
 
 
 def encode_frame(value: Mapping[str, object], *, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
@@ -387,19 +395,17 @@ def parse_result(value: object) -> ExecutionResult:
         raise GuardProtocolError("execution response is invalid")
     try:
         reject_class = RejectClass(str(reject)) if reject is not None else None
+        def amount(source: dict, key: str) -> float | None:
+            return require_number(source[key], key, allow_zero=True) if source.get(key) is not None else None
+
         fees = tuple(
-            ExecutionFee(str(item["coin"]), float(item["amount"]))
+            ExecutionFee(str(item["coin"]), require_number(item["amount"], "amount", allow_zero=True))
             for item in value["fees"]
         )
         return ExecutionResult(
-            filled_qty=float(value.get("filledQty") or 0.0),
-            avg_price=(
-                float(value["avgPrice"]) if value.get("avgPrice") is not None else None
-            ),
-            requested_qty=(
-                float(value["requestedQty"])
-                if value.get("requestedQty") is not None else None
-            ),
+            filled_qty=amount(value, "filledQty") or 0.0,
+            avg_price=amount(value, "avgPrice"),
+            requested_qty=amount(value, "requestedQty"),
             fees=fees,
             client_order_id=(
                 str(value["clientOrderId"])
@@ -414,10 +420,7 @@ def parse_result(value: object) -> ExecutionResult:
                 str(value["rejectReason"])
                 if value.get("rejectReason") is not None else None
             ),
-            retry_after_sec=(
-                float(value["retryAfterSec"])
-                if value.get("retryAfterSec") is not None else None
-            ),
+            retry_after_sec=amount(value, "retryAfterSec"),
             unknown=bool(value.get("unknown")),
             ambiguous_order_id=ambiguous,
             allows_overfill=allows_overfill,

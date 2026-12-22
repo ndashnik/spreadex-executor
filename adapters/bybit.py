@@ -51,7 +51,7 @@ from executor.execution import (
 from executor.instructions import LegMargin, PositionLeverage
 from executor.instruments import INSTRUMENT_TTL_SEC, InstrumentCatalogs
 from executor.models import MARKET_PERP, LegKey
-from executor.position_diagnostics import position_mode_error
+from executor.position_diagnostics import diagnostic_name, position_mode_error
 from executor.settings import Settings
 
 if TYPE_CHECKING:
@@ -62,7 +62,7 @@ log = logging.getLogger("executor.adapters.bybit")
 _EXECUTION_MAX_PAGES = 12
 
 # Market-order terminal states; New/PartiallyFilled mean the venue is still working.
-_TERMINAL = {"Filled", "PartiallyFilledCanceled", "Cancelled", "Rejected", "Deactivated"}
+TERMINAL_ORDER_STATUSES = frozenset({"Filled", "PartiallyFilledCanceled", "Cancelled", "Rejected", "Deactivated"})
 
 _CODES: dict[str, RejectClass] = {
     **dict.fromkeys(("10003", "10004", "10005", "10010", "33004"), RejectClass.PERMISSION),  # key/sign/permission/IP/expired
@@ -413,7 +413,7 @@ class BybitAdapter:
             if row is None:
                 last_err = "order not found"
                 continue
-            terminal = str(row.get("orderStatus")) in _TERMINAL
+            terminal = str(row.get("orderStatus")) in TERMINAL_ORDER_STATUSES
             current = await self._row_result(leg, requested, cid, row, order_id)
             pending = preserve_execution_evidence(pending, current if terminal else replace(current, unknown=True))
             if terminal:
@@ -440,8 +440,12 @@ class BybitAdapter:
                 reject_reason="invalid terminal cumExecQty",
             )
         if filled <= 0:
+            reason = None
+            if str(row.get("orderStatus")) in TERMINAL_ORDER_STATUSES:
+                reason = " ".join(f"{key}={value}" for key in ("orderStatus", "cancelType", "rejectReason")
+                                  if (value := diagnostic_name(row.get(key))))
             return ExecutionResult(0.0, None, requested_qty=requested,
-                             client_order_id=rcid, exchange_order_id=oid)
+                                   client_order_id=rcid, exchange_order_id=oid, reject_reason=reason)
         avg = float(row.get("avgPrice") or 0.0)
         if avg <= 0:
             value = float(row.get("cumExecValue") or 0.0)

@@ -12,10 +12,12 @@ import json
 import logging
 import math
 import time
+from collections import defaultdict
 from uuid import uuid4
 
 from cryptography.exceptions import InvalidSignature
 from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
 
 from executor.budget import VenueBudget, request_work
 from executor.command import command_permission
@@ -33,11 +35,16 @@ from executor.protocol import (
     canonical_json,
     encode_batches,
     execution_reply_payload,
+    frame_limit,
     public_error_code,
     public_error_frame,
 )
 
 log = logging.getLogger(__name__)
+# How far ordinary frames may run ahead of their read shares: a burst is read at once.
+READ_AHEAD_SEC = 5.0
+# A larger frame is never ordinary: many owners could send theirs at one moment.
+ORDINARY_FRAME_BYTES = 32 * 1024
 
 
 class ChannelClosed(ConnectionError):
@@ -46,33 +53,73 @@ class ChannelClosed(ConnectionError):
         self.may_have_reached = may_have_reached
 
 
-def signed_frame(payload: dict, key) -> str:
+class Pace:
+    """A steady rate per second, of which up to ``ahead`` seconds can be used at once."""
+
+    def __init__(self, rate: float, ahead: float = 0.0):
+        if not rate > 0:
+            raise ValueError("invalid executor pace")
+        self.rate, self.ahead, self.until = rate, ahead, 0.0
+        self.turn = asyncio.Lock()  # first come, first served
+
+    def wait(self) -> float:
+        return max(0.0, self.until - self.ahead - time.perf_counter())
+
+    def spend(self, amount: float) -> None:
+        self.until = max(self.until, time.perf_counter()) + amount / self.rate
+
+
+class ReadLimit:
+    """Event-loop time that a group of owners may spend on checking their frames.
+
+    Each owner has a small share that a new connection does not renew. Frames
+    within it are ordinary; the rest, and large ones, are excess. Both kinds have
+    one share for the whole group, where owners take turns, so neither the number
+    of owners nor a busy one of them takes the loop from the others.
+    """
+
+    def __init__(self, *, own: float, ordinary: float, excess: float):
+        self.owners = defaultdict(lambda: Pace(own, READ_AHEAD_SEC))
+        self.ordinary = Pace(ordinary, READ_AHEAD_SEC)
+        self.excess = Pace(excess)
+
+
+def signed_frame(payload: dict, key, *, max_bytes: int = MAX_FRAME_BYTES) -> str:
     raw = canonical_json(payload).encode()
     signature = base64.b64encode(key.sign(raw)).decode()
     frame = canonical_json({"body": payload, "signature": signature})
-    if len(frame.encode()) > MAX_FRAME_BYTES:
+    if len(frame.encode()) > max_bytes:
         raise GuardProtocolError("executor frame too large")
     return frame
+
+
+def _wire_int(text: str) -> int:
+    # The widest integers here are 128-bit stream generations. A wider one
+    # would raise OverflowError in the first float comparison that meets it.
+    value = int(text)
+    if value.bit_length() > 128:
+        raise ValueError("executor integer out of range")
+    return value
 
 
 def verified_frame(raw: str | bytes, key) -> dict:
     try:
         if len(raw.encode() if isinstance(raw, str) else raw) > MAX_FRAME_BYTES:
             raise ValueError()
-        frame = json.loads(raw)
+        frame = json.loads(raw, parse_int=_wire_int)
         if not isinstance(frame, dict) or set(frame) != {"body", "signature"} or not isinstance(frame["body"], dict):
             raise ValueError()
         signature = base64.b64decode(frame["signature"], validate=True)
         key.verify(signature, canonical_json(frame["body"]).encode())
         return frame["body"]
-    except (InvalidSignature, TypeError, ValueError, KeyError, UnicodeError) as exc:
+    except (InvalidSignature, TypeError, ValueError, KeyError, RecursionError) as exc:
         raise GuardProtocolError("invalid executor signature or frame") from exc
 
 
 class Channel:
     def __init__(self, socket, *, session: str, owner_id: int, key, peer_key,
                  handler, timeout: float, frame_ttl: float, clock=time.time, tasks=None, max_pending=64,
-                 protection_reserve=0.25):
+                 protection_reserve=0.25, read_limit: ReadLimit | None = None):
         if (not session or type(owner_id) is not int or owner_id < 0
                 or not math.isfinite(timeout) or timeout <= 0
                 or not math.isfinite(frame_ttl) or frame_ttl <= 0
@@ -83,6 +130,8 @@ class Channel:
         self.key, self.peer_key, self.handler = key, peer_key, handler
         self.timeout, self.frame_ttl, self.clock = timeout, frame_ttl, clock
         self.max_pending = max_pending
+        self.max_frame_bytes = frame_limit(owner_id)
+        self.read_limit = read_limit
         self.normal_pending = max(1, math.floor(max_pending * (1 - protection_reserve)))
         self.closed = False
         self._sent = self._received = 0
@@ -103,7 +152,8 @@ class Channel:
                 now = self.clock()
                 frame = signed_frame(dict(session=self.session, owner=self.owner_id, seq=sequence,
                                           issued=now, expires=now + self.frame_ttl, kind=kind,
-                                          id=request_id, payload=payload), self.key)
+                                          id=request_id, payload=payload), self.key,
+                                     max_bytes=self.max_frame_bytes)
                 self._sent = sequence
                 sending = True
                 await self.socket.send(frame)
@@ -247,7 +297,7 @@ class Channel:
                     try:
                         async for item in result:
                             if request["method"] == "position_events":
-                                for frame in encode_batches(item.items(), dict, max_bytes=MAX_FRAME_BYTES - 1024):
+                                for frame in encode_batches(item.items(), dict, max_bytes=self.max_frame_bytes - 1024):
                                     await self._send("event", request_id, json.loads(frame))
                             else:
                                 await self._send("event", request_id, item)
@@ -267,15 +317,40 @@ class Channel:
         finally:
             self._changes.pop(request_id, None)
 
+    def _verify(self, raw) -> dict:
+        body = verified_frame(raw, self.peer_key)
+        self._validate(body)
+        return body
+
+    async def _read(self, raw) -> dict:
+        # Frames buffered during a pause arrive without suspending the
+        # reader. One turn per frame lets consumers drain the bounded
+        # queues as fast as they fill, so a backlog never overflows them.
+        await asyncio.sleep(0)
+        limit = self.read_limit
+        if limit is None:
+            return self._verify(raw)
+        own = limit.owners[self.owner_id]
+        ordinary = len(raw) <= ORDINARY_FRAME_BYTES and not own.wait()
+        shares = (limit.ordinary, own) if ordinary else (limit.excess,)
+        async with shares[0].turn:
+            if wait := shares[0].wait():
+                await asyncio.sleep(wait)
+                if self.closed or self.socket.state is not State.OPEN:
+                    # What an ended session left unread must not hold up the others.
+                    raise ChannelClosed(may_have_reached=True)
+            started = time.perf_counter()
+            try:
+                return self._verify(raw)
+            finally:
+                spent = time.perf_counter() - started
+                for share in shares:
+                    share.spend(spent)
+
     async def run(self):
         try:
             async for raw in self.socket:
-                # Frames buffered during a pause arrive without suspending the
-                # reader. One turn per frame lets consumers drain the bounded
-                # queues as fast as they fill, so a backlog never overflows them.
-                await asyncio.sleep(0)
-                body = verified_frame(raw, self.peer_key)
-                self._validate(body)
+                body = await self._read(raw)
                 kind, request_id, payload = body["kind"], body["id"], body["payload"]
                 if kind in ("request", "subscribe"):
                     if not isinstance(payload.get('args'),dict):

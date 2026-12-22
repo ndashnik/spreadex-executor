@@ -22,7 +22,6 @@ from executor.protocol import GuardPublicError
 TOKEN_CONFLICT = "token_conflict"
 UPDATE_REQUIRED = "update_required"
 _LIMITS = re.compile(r"^\s*(\d{1,12}(?:[.,]\d{1,2})?)\s+(\d{1,2})\s*[xх]?\s*$", re.IGNORECASE)
-_SOURCE_CLI = "sudo bash manage.sh"
 _POLL_SECONDS = 2
 _MENU_RETRY_SECONDS = 60
 
@@ -211,20 +210,16 @@ class OwnerBot:
             payload["reply_markup"] = dict(inline_keyboard=buttons)
         return await self.request("sendMessage", payload)
 
-    async def _send_notice(self, chat, t, message, command=None, *, title=None):
-        options = {}
-        if command:
-            if self.release_updates:
-                command = f"sudo spreadex {command}"
-            else:
-                message += f"\n{t['source_directory']}"
-                command = f"{_SOURCE_CLI} {command}"
-            options["buttons"] = [[{"text": t["copy_command"], "copy_text": {"text": command}}]]
-            message += f"\n\n{command}"
+    async def _send_notice(self, chat, message, command=None, *, title=None):
+        if not title and not command:
+            return await self.send(chat, message)
+        text = escape(message, quote=False)
         if title:
-            options["parse_mode"] = "HTML"
-            message = f"<b>{_card_field(title)}</b>\n{escape(message, quote=False)}"
-        return await self.send(chat, message, **options)
+            text = f"<b>{_card_field(title)}</b>\n{text}"
+        if command:
+            cli = "sudo spreadex" if self.release_updates else "sudo bash manage.sh"
+            text += f"\n\n<code>{cli} {escape(command, quote=False)}</code>"
+        return await self.send(chat, text, parse_mode="HTML")
 
     async def _edit(self, callback, text, *, buttons=None, parse_mode=None):
         message = callback["message"]
@@ -248,8 +243,12 @@ class OwnerBot:
             self.availability.record("panel", method="panel", reason=failure_reason(exc))
             return t["panel_unavailable"], [[self._button(t["disconnect"], "engine:0")]]
         self.availability.record("panel", method="panel")
-        return panel_text(status, language), [
-            [self._toggle(status, t)], [self._button(t["limits"], "limits")], [self._button(t["language"], "language")]]
+        buttons = [[self._toggle(status, t)], [self._button(t["limits"], "limits")]]
+        if self.release_updates and (enabled := self.owner.auto_update) is not None:
+            buttons.append([self._button(t["auto_on" if enabled else "auto_off"],
+                                         "auto:0" if enabled else "auto:1")])
+        buttons.append([self._button(t["language"], "language")])
+        return panel_text(status, language), buttons
 
     async def send_placement_code(self, identity, code):
         chat, language = await self._confirmation_chat()
@@ -411,6 +410,9 @@ class OwnerBot:
             status = await self.owner.set_engine_enabled(data == "engine:1")
             text = t["link_enabled"] if status["engineEnabled"] else t["link_off"].rstrip()
             return text, [[self._toggle(status, t)], [self._button(t["back"], "panel")]]
+        if data in ("auto:0", "auto:1") and self.release_updates:
+            self.owner.set_auto_update(data == "auto:1")
+            return await self._panel(language)
         if data.startswith("language:") and data[9:] in TEXTS:
             language = data[9:]
             await self.owner.set_language(language)
@@ -533,9 +535,11 @@ class OwnerBot:
             self.owner.update_notified = True
             try:
                 notice = t[UPDATE_REQUIRED]
+                command = "update" if self.release_updates else None
                 if self.release_updates is False:
-                    notice += f"\n{t['update_source']}\n\n{_SOURCE_CLI} update IMAGE"
-                await self._send_notice(chat, t, notice, "update" if self.release_updates else None)
+                    notice += f"\n{t['update_source']}"
+                    command = "update IMAGE"
+                await self._send_notice(chat, notice, command)
             except Exception:
                 self.owner.update_notified = False
                 raise
@@ -566,7 +570,9 @@ class OwnerBot:
         resolved = event == "account.reverification_failed" and label is not None and notice["issue_code"] is None
         try:
             if not resolved:
-                await self._send_notice(chat, t, message, command, title=title)
+                if command and not self.release_updates:
+                    message += f"\n{t['source_directory']}"
+                await self._send_notice(chat, message, command, title=title)
         except Exception:  # Already recorded by the Telegram transport.
             delivered = False
         else:
@@ -612,8 +618,11 @@ class OwnerBot:
                     if scope[0] is not None and menu_task is None and (scope != menu_scope or loop.time() >= retry_at):
                         menu_scope = scope
                         menu_task = callbacks.create_task(self._register_menu(*scope))
-                    updates = await self.request("getUpdates", dict(offset=configured["telegram_offset"], timeout=_POLL_SECONDS,
+                    offset = configured["telegram_offset"]
+                    updates = await self.request("getUpdates", dict(offset=offset, timeout=_POLL_SECONDS,
                         allowed_updates=["message", "callback_query"]))
+                    if offset and not updates:
+                        await self.owner.guard.store.owner_updates_confirmed(offset)
                     for update in updates:
                         await self.update(update, callbacks=callbacks)
                     self.availability.record("poll", method="poll")

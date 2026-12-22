@@ -106,7 +106,7 @@ from executor.position_diagnostics import (
 )
 from executor.positions import FEED_SETTLE_SEC, PositionReader
 from executor.protocol import (
-    MAX_FRAME_BYTES,
+    PERSONAL_FRAME_BYTES,
     GuardProtocolError,
     GuardPublicError,
     canonical_json,
@@ -767,7 +767,7 @@ class ExecutionGuard:
             attempts = result["attempts"]
             reviewed = result.get("reviewedPosition")
             page, size = [], 128 + (len(canonical_json(reviewed).encode('utf-8')) if reviewed is not None else 0)
-            if size >= MAX_FRAME_BYTES - 4096:
+            if size >= PERSONAL_FRAME_BYTES - 4096:
                 raise GuardProtocolError('reviewed position exceeds the IPC frame limit')
             for attempt in attempts:
                 # Budget the wire form. Venue diagnostics in the local journal
@@ -777,7 +777,7 @@ class ExecutionGuard:
                 if public_response is not response:
                     attempt = {**attempt, "response": public_response}
                 extra = len(canonical_json(attempt).encode("utf-8")) + 1
-                if size + extra >= MAX_FRAME_BYTES - 4096:
+                if size + extra >= PERSONAL_FRAME_BYTES - 4096:
                     if not page:
                         raise GuardProtocolError("execution receipt exceeds the IPC frame limit")
                     break

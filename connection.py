@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -30,7 +31,7 @@ from executor.protocol import MAX_FRAME_BYTES, PROTOCOL_VERSION, GuardProtocolEr
 
 log = logging.getLogger(__name__)
 
-# Grace period for mandatory updates and server-side position alerts.
+# Grace period for offline restarts and server-side connection alerts.
 CONNECTION_NOTICE_DELAY_SEC = 5 * 60
 
 
@@ -176,7 +177,9 @@ async def run_outbound(*, url, owner_id, key, peer_key, handler, timeout, frame_
                         if tasks:
                             await finish_cleanup(asyncio.gather(*tuple(tasks), return_exceptions=True))
             with suppress(TimeoutError):
-                await asyncio.wait_for(stop.wait(), retry_sec)
+                # Every executor loses a restarted server at the same moment.
+                # The spread keeps them from returning at the same moment too.
+                await asyncio.wait_for(stop.wait(), retry_sec * random.uniform(0.5, 1.5))
     finally:
         # Accepted financial work finishes even if its reply lost the link.
         # The process's shutdown deadline is enforced by its supervisor.

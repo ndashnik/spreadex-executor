@@ -176,6 +176,8 @@ class _Position:
     changed_at: float | None = None        # perf_counter of the first frame of an unconfirmed quantity
     changed_stamp: int = 0                 # that frame's venue clock or sequence
     reads: int = 0                         # REST reads begun since that frame
+    first_rest_delay_ms: float | None = None
+    previous_flat: bool | None = None
     check_reason: str | None = None        # why that quantity needed a REST check
     recheck_qty: float | None = None       # REST quantity a repeated stale frame is checked against
     settlements: dict[tuple[str, str, str], int] | None = None
@@ -651,6 +653,12 @@ class PrivateFeed:
             return True
         if revision != position.revision and (position.needs_rest or position.refusal is not None):
             return False  # a GET begun before invalidation cannot clear it
+        if newer_read_completed or frames != position.frames:
+            # An undated GET cannot overwrite a mode that changed while it
+            # was in flight, even when the position size stayed the same.
+            latest = position.value or position.frame
+            if latest is not None and snapshot.order_margin_mode != latest.order_margin_mode:
+                return False
         if snapshot.margin_mode is not None and position.margin_mode not in {None, snapshot.margin_mode}:
             # Another margin bucket's position, which the stream has not shown
             # yet: its time does not order against this record's clock. A GET
@@ -834,6 +842,8 @@ class PrivateFeed:
         if position.changed_at is None or previous is None or not _same_position(previous, value):
             position.changed_at, position.changed_stamp = time.perf_counter(), stamp
             position.reads, position.check_reason = 0, None
+            position.first_rest_delay_ms = None
+            position.previous_flat = position.value.signed_qty == 0 if position.value is not None else None
         clock = self.protocol.position_clock(position.leg)
         if position.value is not None and position.as_of is not None:
             # A newer frame on the confirmed position's clock replaces it.
@@ -994,7 +1004,7 @@ class PrivateFeed:
 
     def _confirm(self, position: _Position, value: PositionSnapshot, as_of: int | None):
         position.refusal = None  # retire the verdict only after an accepted fresh read
-        previous = position.value
+        previous, previous_as_of = position.value, position.as_of
         # A margin bucket's time stays the record's ordering floor only.
         position.value, position.as_of = value.without_bucket_time(), as_of
         position.margin_mode = value.margin_mode or position.margin_mode
@@ -1010,6 +1020,8 @@ class PrivateFeed:
                           symbol=position.leg.raw_symbol, account_id=getattr(self.adapter, "account_id", None),
                           generation=self.generation, signed_qty=value.signed_qty,
                           wire_stamp=position.changed_stamp, source_time_ms=as_of, rest_reads=position.reads,
+                          previous_as_of=previous_as_of, previous_flat=position.previous_flat,
+                          first_rest_delay_ms=position.first_rest_delay_ms,
                           check=position.check_reason)
         position.changed_at, position.reads, position.check_reason, position.recheck_qty = None, 0, None, None
 
@@ -1017,6 +1029,8 @@ class PrivateFeed:
         """A REST read of this position begins."""
         position = self.positions.get(self.key(leg))
         if position is not None:
+            if not position.reads and position.changed_at is not None:
+                position.first_rest_delay_ms = round((time.perf_counter() - position.changed_at) * 1000, 3)
             position.reads += 1
 
     @staticmethod

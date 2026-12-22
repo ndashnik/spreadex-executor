@@ -376,8 +376,8 @@ def _sample_stalls(loop: asyncio.AbstractEventLoop, loop_thread: int, stop: thre
                 stacks[stack] += 1
         unanswered_ms = (time.monotonic() - asked) * 1000
         if stacks and unanswered_ms >= stall_ms:
-            log.warning("event loop stall unanswered_ms=%.0f samples=%d stacks=%s",
-                        unanswered_ms, stacks.total(), json.dumps(stacks.most_common(3)))
+            log.warning("event loop stall unanswered_ms=%.0f started_ns=%d samples=%d stacks=%s",
+                        unanswered_ms, round(asked * 1e9), stacks.total(), json.dumps(stacks.most_common(3)))
         stop.wait(probe_sec)
 
 

@@ -43,8 +43,18 @@ class _Notices(msgspec.Struct, gc=False):
     symbols: list[_Symbol]
 
 
+class _Rules(msgspec.Struct, gc=False):
+    symbols: list[msgspec.Raw]
+
+
+class _Name(msgspec.Struct, gc=False):
+    symbol: str
+
+
 _NOTICES = msgspec.json.Decoder(_Notices)
 _FILTERS = msgspec.json.Decoder(list[_Filter])
+_RULES = msgspec.json.Decoder(_Rules)
+_NAME = msgspec.json.Decoder(_Name)
 
 
 def parse_instrument(row: dict, *, futures: bool) -> InstrumentMeta:
@@ -78,7 +88,8 @@ class BinanceExchangeInfo:
             MARKET_PERP: settings.binance_rest_fut.rstrip('/') + '/fapi/v1/exchangeInfo',
         }
         self.http = http
-        # The futures response is shared only while loading, never retained in memory.
+        # Notice polls only share the in-flight request. The rules cache keeps
+        # one indexed response, never the object graph of every contract.
         self._futures_response = AsyncTTLCache(self._fetch_futures, ttl_sec=0)
         self._futures = AsyncTTLCache(self._load_futures, ttl_sec=BINANCE_INSTRUMENT_TTL_SEC)
         self._spot = AsyncTTLCache(self._load_spot, ttl_sec=BINANCE_INSTRUMENT_TTL_SEC)
@@ -120,7 +131,8 @@ class BinanceExchangeInfo:
             if market == MARKET_SPOT:
                 value = await self._spot.get(symbol, max_age=max_age)
             elif market == MARKET_PERP:
-                value = (await self._futures.get(MARKET_PERP, max_age=max_age)).get(symbol)
+                rules = await self._futures.get(MARKET_PERP, max_age=max_age)
+                value = self._futures_instrument(rules, symbol)
             else:
                 raise ValueError(f'unsupported Binance market {market!r}')
         except aiohttp.ClientResponseError as exc:
@@ -148,7 +160,35 @@ class BinanceExchangeInfo:
 
     async def _load_futures(self, market: str):
         payload = await self._futures_response.get(market)
-        return self._parse_instruments(msgspec.json.decode(payload), market)
+        return self._index_futures(payload)
+
+    @staticmethod
+    def _index_futures(payload: bytes) -> dict[str, msgspec.Raw | InstrumentMeta | str]:
+        rules = {}
+        for row in _RULES.decode(payload).symbols:
+            try:
+                symbol = _NAME.decode(row).symbol
+            except msgspec.ValidationError:
+                continue  # an unidentifiable row cannot invalidate unrelated contracts
+            if symbol:
+                rules[symbol] = (f'binance symbol {symbol} is duplicated in exchangeInfo'
+                                 if symbol in rules else row)
+        if not rules:
+            raise ValueError('Binance exchangeInfo contains no identifiable symbols')
+        return rules
+
+    @staticmethod
+    def _futures_instrument(rules, symbol: str) -> InstrumentMeta | str | None:
+        value = rules.get(symbol)
+        if isinstance(value, msgspec.Raw):
+            # No await between lookup and replacement. Concurrent readers parse
+            # each contract once, and a refresh replaces the entire index.
+            try:
+                value = parse_instrument(msgspec.json.decode(value), futures=True)
+            except (KeyError, TypeError, ValueError, OverflowError, InvalidOperation) as exc:
+                value = f'binance symbol {symbol} has invalid metadata: {exc}'
+            rules[symbol] = value
+        return value
 
     async def _load_spot(self, symbol: str) -> InstrumentMeta | None:
         payload = await self.http.get_json(
@@ -158,32 +198,14 @@ class BinanceExchangeInfo:
         )
         if payload is None:
             return None
-        # A per-row error is useful in a bulk table, but must not become a cached spot rule.
-        value = self._parse_instruments(payload, MARKET_SPOT).get(symbol)
-        if not isinstance(value, InstrumentMeta):
-            raise ValueError(value or 'Binance exchangeInfo omitted the requested symbol')
-        return value
-
-    @staticmethod
-    def _parse_instruments(payload, market: str) -> dict[str, InstrumentMeta | str]:
         rows = payload.get('symbols') if isinstance(payload, dict) else None
-        if not isinstance(rows, list):
-            raise ValueError('invalid Binance exchangeInfo symbols')
-        instruments = {}
-        for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get('symbol'), str) or not row['symbol']:
-                continue
-            symbol = row['symbol']
-            if symbol in instruments:
-                instruments[symbol] = f'binance symbol {symbol} is duplicated in exchangeInfo'
-                continue
-            try:
-                instruments[symbol] = parse_instrument(row, futures=market == MARKET_PERP)
-            except (KeyError, TypeError, ValueError, OverflowError, InvalidOperation) as exc:
-                instruments[symbol] = f'binance symbol {symbol} has invalid metadata: {exc}'
-        if not instruments:
-            raise ValueError('Binance exchangeInfo contains no identifiable symbols')
-        return instruments
+        if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                or rows[0].get('symbol') != symbol):
+            raise ValueError('Binance exchangeInfo did not return the requested symbol')
+        try:
+            return parse_instrument(rows[0], futures=False)
+        except (KeyError, TypeError, ValueError, OverflowError, InvalidOperation) as exc:
+            raise ValueError(f'binance symbol {symbol} has invalid metadata: {exc}') from exc
 
     def update(self, payload: bytes) -> None:
         rows = _NOTICES.decode(payload).symbols

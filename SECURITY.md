@@ -24,8 +24,8 @@ Executor sends metrics on VPS resource usage, latency, and order execution
 to Spreadex to help improve service performance and stability.
 
 Protect access to your VPS, Docker, personal bot, and Telegram account. Through
-the bot, your Telegram account approves openings, changes approval limits, and
-connects Spreadex. A stolen bot token lets someone impersonate the bot, read
+the bot, your Telegram account approves openings, changes approval limits,
+connects Spreadex, and controls auto-update. A stolen bot token lets someone impersonate the bot, read
 your messages to it, and send buttons that perform these actions when pressed.
 Keep `.env`, backups, the bot token, and the `identity` volume private. Restrict
 access to the settings file to its owner, either the service user or root.
@@ -49,8 +49,13 @@ On official installations, `sudo spreadex update` accepts only images from
 the verified release list. The signed installer pins the list URL and public
 key. If either value in `.env` is missing or differs, the update stops before
 contacting Docker. Only source builds allow manual image selection.
-The owner runs updates on the VPS.
-Your personal bot lets you know if you need to update Executor.
+
+[Auto-update](README.md#updating-and-moving-to-another-vps) is off by default.
+Enabling it in your paired private chat authorizes the VPS to install future
+signed releases without asking you each time. The installer sets up a systemd
+timer. The bot changes only a local setting and has no Docker or `sudo` access.
+Engine can defer a restart for the current connection. It cannot enable updates,
+choose the image, or supply a shell command to the VPS.
 
 Lighter requests are signed by a prebuilt native library from the `lighter-sdk`
 package, pinned by hash in `requirements.lock`; its source is not part of Executor.
@@ -65,7 +70,7 @@ or set [limits without confirmation](README.md#personal-bot-controls).
 For an active entry, lowering the trigger below the approved threshold,
 increasing slippage or portion size, or switching portion modes requires
 your approval even within those automatic limits.
-Only you add keys, change approval limits, disconnect Spreadex and update Executor.
+Only you add keys, change approval limits, disconnect Spreadex and authorize auto-update.
 
 Executor also has protective limits:
 

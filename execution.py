@@ -25,6 +25,7 @@ Contract (frozen 2026-07-17 from live probes on Binance/Bitget):
 import enum
 import math
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -623,6 +624,9 @@ class PositionSnapshot:
     # only that bucket's frames and reads in the feed and never dates the
     # account position. Internal; not part of IPC.
     margin_mode: str | None = field(default=None, compare=False, repr=False)
+    # Bitget names the mode on the order, but its one-way position has a
+    # single clock. This metadata must not select a separate OKX-style clock.
+    order_margin_mode: str | None = field(default=None, compare=False, repr=False)
 
     def without_bucket_time(self) -> "PositionSnapshot":
         """This position as the account sees it: a margin bucket's time does not date it."""
@@ -649,7 +653,8 @@ class PositionSnapshot:
             raise ValueError("position entry_price must be positive")
         if self.available_qty is not None and self.available_qty < 0.0:
             raise ValueError("position available_qty must not be negative")
-        if self.cost_usd is not None and (not isinstance(self.cost_usd, Fraction) or self.cost_usd < 0):
+        if self.cost_usd is not None and (
+                not isinstance(self.cost_usd, Fraction) or not 0 <= self.cost_usd <= sys.float_info.max):
             raise ValueError("position cost_usd must be an exact nonnegative amount")
 
 

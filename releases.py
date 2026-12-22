@@ -132,10 +132,13 @@ def build_installer(index, key, *, installer_url, release_url, engine_url, engin
     # The installed copy also pins the release channel for future updates.
     args = shlex.join(["bootstrap", release["image"], engine_url,
                        encoded(engine_key.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))])
+    # Repeat setup can target an older installed image. Ship the prompt with the signed installer.
+    token_reader = (source / "secret_input.py").read_text(encoding="utf-8")
     header = (
         "#!/usr/bin/env bash\n"
         f"readonly signed_release_url={shlex.quote(release_url)}\n"
         f"readonly signed_release_key={encoded(publisher.public_bytes_raw())}\n"
+        f"readonly signed_token_reader={shlex.quote(token_reader)}\n"
         f'if [[ ${{1:-}} == bootstrap ]]; then set -- {args}; fi\n'
     )
     installer = header.encode() + (source / "manage.sh").read_bytes()

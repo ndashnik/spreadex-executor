@@ -11,7 +11,7 @@ import math
 import time
 from urllib.parse import urlencode
 
-from executor.adapters.bybit import bybit_liquidation_price
+from executor.adapters.bybit import TERMINAL_ORDER_STATUSES as BYBIT_TERMINAL, bybit_liquidation_price
 from executor.adapters.credentials import MARGIN_MODES
 from executor.adapters.grvt import position as grvt_position
 from executor.adapters.grvt import wire_client_id as grvt_client_id
@@ -20,7 +20,7 @@ from executor.adapters.kucoin import MARGIN_MODES as KUCOIN_MARGIN_MODES
 from executor.adapters.kucoin import log_futures_short_fill
 from executor.adapters.okx import parse_position_contracts
 from executor.adapters.private import FRAME_CLOCK, REST_CLOCK, SHARED_CLOCK
-from executor.adapters.quant import parse_fees
+from executor.adapters.quant import parse_fees, parse_nonnegative_quantity
 from executor.adapters.rest import NotSentError, TransportError
 from executor.capacity import add_qty, exact, scale_qty
 from executor.common.contracts import GATE_DECIMAL_SIZE
@@ -125,7 +125,7 @@ class Stream:
     parse_liquidation = staticmethod(parse_liquidation_price)
 
     def position(self, feed, symbol, qty, price, stamp, *, source_time_ms=None, liquidation_price=None,
-                 liquidation_stamp=None, margin_mode=None, position_trade=None):
+                 liquidation_stamp=None, margin_mode=None, position_trade=None, order_margin_mode=None):
         if not feed.watches("perp:" + symbol):
             return
         qty, price = _number(qty), _number(price)
@@ -134,6 +134,7 @@ class Stream:
             liquidation_price=self.parse_liquidation(liquidation_price) if qty else None,
             liquidation_stamp=liquidation_stamp if qty else None,
             margin_mode=margin_mode if qty else None,
+            order_margin_mode=order_margin_mode if qty else None,
         ), stamp, position_trade=position_trade)
 
     @staticmethod
@@ -209,7 +210,7 @@ class BybitStream(Stream):
                 else:
                     result = await self.adapter._row_result(order.leg, order.requested, order.client_id, row,
                         order.exchange_id)
-                    self.execution(feed, order, result, row["orderStatus"] in {"Filled", "Cancelled", "Rejected", "Deactivated", "PartiallyFilledCanceled"})
+                    self.execution(feed, order, result, row["orderStatus"] in BYBIT_TERMINAL)
             elif topic == "position.linear":
                 if not feed.watches("perp:" + row["symbol"]):
                     continue
@@ -861,7 +862,8 @@ class KucoinStream(Stream):
 class BitgetStream(Stream):
     async def url(self):
         from executor.adapters.bitget import _UnifiedApi
-        self.unified = isinstance(await self.adapter._dialect(), _UnifiedApi)
+        self.api = await self.adapter._dialect()
+        self.unified = isinstance(self.api, _UnifiedApi)
         return "wss://ws.bitget.com/v3/ws/private" if self.unified else "wss://ws.bitget.com/v2/ws/private"
 
     async def subscribe(self, ws):
@@ -924,6 +926,9 @@ class BitgetStream(Stream):
                         raise ValueError("Bitget classic execution omitted its average price")
             return
         stamp = int(value.get("ts", 0))
+        snapshot = channel in ("position", "positions") and value.get("action") == "snapshot"
+        if snapshot and not isinstance(value.get("data"), list):
+            raise ValueError("Bitget position snapshot is missing its rows")
         seen = set()
         for row in value.get("data", []):
             if channel == "account":
@@ -936,26 +941,33 @@ class BitgetStream(Stream):
                                      coin["available"], stamp)
             elif channel in ("position", "positions"):
                 symbol = row["symbol"] if self.unified else row["instId"]
-                seen.add("perp:" + symbol)
-                if not feed.watches("perp:" + symbol):
+                key = "perp:" + symbol
+                if not feed.watches(key):
                     continue
+                duplicate = key in seen
+                seen.add(key)
                 mode = row.get("holdMode") if self.unified else row.get("posMode")
                 if mode == "hedge_mode":
-                    feed.reject_position("perp:" + symbol, position_mode_error(
+                    feed.reject_position(key, position_mode_error(
                         "Bitget private position requires one-way mode", source="ws", rows=[row],
                         event="positions", envelope=value,
                     ), stamp)
                     continue
                 if mode != "one_way_mode":
                     raise TransportError("Bitget private position mode ambiguous")
-                qty = _number(row["size"] if self.unified else row["total"])
+                qty = parse_nonnegative_quantity(row.get("size" if self.unified else "total"))
+                if duplicate or qty is None:
+                    # Only a unique row with a known size can prove this position.
+                    feed.recheck(key=key)
+                    continue
                 side = row["posSide"] if self.unified else row["holdSide"]
                 if side not in ("long", "short"):
                     raise TransportError("Bitget private position side ambiguous")
                 self.position(feed, symbol, -qty if side == "short" else qty,
                               row["avgPrice"] if self.unified else row["openPriceAvg"], stamp,
+                              order_margin_mode=row.get("marginMode"),
                               liquidation_price=row.get("liqPrice" if self.unified else "liquidationPrice"))
-        if channel in ("position", "positions") and value.get("action") == "snapshot":
+        if snapshot:
             for key, position in tuple(feed.positions.items()):
                 if position.leg.market == "perp" and key not in seen:
                     self.position(feed, position.leg.raw_symbol, 0, 0, stamp)

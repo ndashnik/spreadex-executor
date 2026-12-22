@@ -592,7 +592,7 @@ async def _admission_connection(pool, stage):
     with timed("guard_pool_acquire", operation=stage):
         conn = await pool.acquire()
     try:
-        with timed(stage):
+        with timed(stage, backend_pid=conn.get_server_pid()):
             yield conn
     finally:
         await pool.release(conn)
@@ -4929,6 +4929,15 @@ class GuardStore:
         row = await pool.fetchrow("""update executor_owner set telegram_offset=$1
             where singleton and telegram_offset<=$2 returning telegram_chat_id,language,approval_limit_usd,approval_max_leverage""", update_id + 1, update_id)
         return dict(row) if row is not None else None
+
+    async def owner_updates_confirmed(self, offset: int) -> None:
+        """Telegram no longer repeats what precedes ``offset``.
+
+        After a week without updates it numbers the next one at random, so an
+        offset kept any longer would hide every later action of the owner.
+        """
+        pool = await get_postgres_pool()
+        await pool.execute("update executor_owner set telegram_offset=0 where singleton and telegram_offset=$1", offset)
 
     # ---- egress: the IP a user's private traffic leaves from ----
 

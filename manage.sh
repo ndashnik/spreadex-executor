@@ -5,13 +5,64 @@ script=$(realpath -- "${BASH_SOURCE[0]}")
 cd -- "$(dirname -- "$script")"
 directory=/opt/spreadex-executor
 shortcut=/usr/local/bin/spreadex
+unit_dir=/etc/systemd/system
+automatic=false
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+install_step() {
+    [[ $action == install ]] || return 0
+    install_stage=$((install_stage + 1))
+    printf '[%d/5] %s... ' "$install_stage" "$1"
+}
+database_step() {
+    printf '✓ Settings checked.\n'
+    install_step 'Preparing database'
+}
 lock_installation() {
     exec 9>.executor.lock
-    flock -n 9 || fail 'Another setup, account or update command is running. Finish it first.'
+    if ! flock -n 9; then
+        if $automatic; then exit 75; fi
+        fail 'Another setup, account or update command is running. Finish it first.'
+    fi
+}
+install_timer() {
+    # The host owns both units. Nothing from the container becomes a command.
+    local unit=spreadex-update
+    cat > "$scratch/$unit.service" <<EOF
+[Unit]
+Description=Check for a signed Spreadex Executor update
+After=docker.service network-online.target
+
+[Service]
+Type=exec
+ExecStart=$directory/manage.sh auto-update
+RestartForceExitStatus=75
+RestartSec=1min
+EOF
+    cat > "$scratch/$unit.timer" <<EOF
+[Unit]
+Description=Check for Spreadex Executor updates every ten minutes
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=10min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+EOF
+    # The executor is already running. Only advertise a working timer, and
+    # always let the owner finish pairing if systemd is unavailable.
+    if install -m 0644 "$scratch/$unit.service" "$scratch/$unit.timer" "$unit_dir/" &&
+        systemctl daemon-reload && systemctl enable --now "$unit.timer"; then
+        touch .executor-update/timer
+    else
+        rm -f -- .executor-update/timer
+        printf '\nAuto-update unavailable. Check systemd and repeat Install for this release. Manual updates still work.\n' >&2
+    fi
 }
 compose() { docker compose --file compose.yml --env-file .env "$@"; }
+monotonic_ns() { python3 -I -c 'import time; print(time.monotonic_ns())'; }
 db() { compose exec -T postgres psql -X -U postgres -d executor -v ON_ERROR_STOP=1 "$@"; }
 db_schema() { db "$@" -Atc 'select name from schema_migrations order by name'; }
 setting() { sed -n "s/^$1=//p" .env; }
@@ -25,19 +76,129 @@ save_setting() {
     mv -- "$settings" .env
     sync -f .env
 }
-check_bot_token() {
-    [[ $1 =~ ^[a-zA-Z0-9:_-]+$ ]] || fail 'Invalid Telegram bot token.'
+verified_bot_token() {
+    # Only fd 3 returns the secret to the shell's command substitution.
+    python3 -I "${token_reader[@]}" "$@" 3>&1 >&2
+}
+service_status() {
+    local state
+    state=$(compose ps --all --format '{{.State}} {{.Health}}' "$1" 2>/dev/null) || state=unavailable
+    state=${state% }
+    printf '%s\n' "${state:-not created}"
+}
+auto_update_setting() {
+    # Docker itself can exit with status 1. Only an explicit off means opt-out.
+    # An interrupted update can leave Executor stopped, so read its volume directly.
+    local value
+    value=$(compose run --rm -T --no-deps --entrypoint sh executor -c '
+        if [ -f "${EXECUTION_GUARD_KEY_DIR:-/var/lib/nda-runtime/identity}/auto-update" ]; then
+            echo on
+        else
+            echo off
+        fi' </dev/null) || return 1
+    [[ $value == on || $value == off ]] || return 1
+    printf '%s\n' "$value"
+}
+connected() { compose exec -T executor python -I -m executor health --connected >/dev/null 2>&1; }
+show_status() {
+    local details linked enabled version='' ip bot runtime connection=unavailable
+    runtime=$(service_status executor)
+    printf 'Executor: %s\nPostgreSQL: %s\n' "$runtime" "$(service_status postgres)"
+    if [[ $runtime == running* ]]; then
+        version=$(compose exec -T executor python -I -c 'from importlib.metadata import version; print(version("spreadex-executor"))' 2>/dev/null) || version=
+    fi
+    if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf 'Version: %s\n' "$version"
+    elif [[ $installed_image =~ @sha256:([0-9a-f]{64})$ ]]; then
+        printf 'Configured image: sha256:%.12s\n' "${BASH_REMATCH[1]}"
+    fi
+    details=$(db -Atc 'select telegram_chat_id is not null, engine_enabled from executor_owner where singleton' 2>/dev/null) || details=
+    IFS='|' read -r linked enabled <<< "$details"
+    if [[ $enabled == f ]]; then
+        connection=disabled
+    elif [[ $enabled == t && $runtime == 'running healthy' ]]; then
+        connection=disconnected
+        if connected; then connection=connected; fi
+    fi
+    case $linked in
+        t) linked=linked ;;
+        f) linked='not linked (repeat Install)' ;;
+        *) linked=unknown ;;
+    esac
+    ip=$(setting EXECUTOR_DIRECT_IP)
+    [[ $ip =~ ^[0-9.]+$ ]] || ip=unknown
+    printf 'Spreadex: %s\nConfigured IPv4: %s\nFree disk (installation): %s\n' "$connection" "$ip" "$(df -h --output=avail . | awk 'NR==2 {print $1}')"
+    bot=$(EXECUTOR_TELEGRAM_TOKEN="$(setting EXECUTOR_TELEGRAM_TOKEN)" python3 -I "${token_reader[@]}" --status 2>/dev/null) || bot='verification unavailable'
+    printf 'Telegram: %s, %s\n' "$bot" "$linked"
+    if [[ -f .executor-update/timer ]]; then
+        printf 'Auto-update: %s\n' "$(auto_update_setting 2>/dev/null || echo unavailable)"
+    fi
+    if [[ -f $pending || -f $verifying ]]; then printf 'Update interrupted. Run update or restore.\n'; fi
 }
 quiet() {
     local output
     output=$("$@" 2>&1) || { printf '%s\n' "$output" >&2; return 1; }
 }
-fetch_image() { docker image inspect "$1" >/dev/null 2>&1 || quiet docker pull "$1"; }
+fetch_image() {
+    if docker image inspect "$1" >/dev/null 2>&1; then
+        install_step 'Using local Executor image'
+    else
+        install_step 'Downloading Executor image'
+        quiet docker pull "$1"
+    fi
+}
 require_digest() {
     [[ $1 =~ ^[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}$ ]] || fail 'The release does not specify a verified image.'
 }
 journal_idle() {
     [[ $(db -Atc "select not exists (select 1 from guard_execution_attempts where state in ('dispatching', 'unknown'))") == t ]]
+}
+restart_executor() {
+    compose up -d --no-deps --no-build --wait --wait-timeout 60 executor
+}
+set_bot_offset() {
+    [[ $1 =~ ^[0-9]+$ ]] || return 1
+    [[ $(db -Atc "update executor_owner set telegram_offset=$1 where singleton and telegram_chat_id=$chat_id returning true" -q) == t ]]
+}
+rollback_token() {
+    printf 'Token change failed. Restoring the previous configuration...\n' >&2
+    if compose stop executor >/dev/null 2>&1 &&
+        { [[ -z $old_offset ]] || set_bot_offset "$old_offset"; } &&
+        mv -f -- "$saved_settings" .env &&
+        restart_executor >/dev/null 2>&1; then
+        printf 'Previous configuration restored.\n' >&2
+    else
+        fail 'Recovery incomplete. Check status before trading.'
+    fi
+}
+change_token() {
+    local previous replacement token next_offset
+    unset EXECUTOR_TELEGRAM_TOKEN EXECUTOR_IMAGE
+    chat_id=$(db -Atc 'select telegram_chat_id from executor_owner where singleton')
+    [[ $chat_id =~ ^[1-9][0-9]*$ ]] || fail 'Telegram is not linked. Repeat Install to finish pairing.'
+    previous=$(setting EXECUTOR_TELEGRAM_TOKEN)
+    [[ ${previous%%:*} =~ ^[1-9][0-9]*$ && $previous == *:* ]] || fail 'Invalid saved bot ID.'
+    replacement=$(verified_bot_token --change "${previous%%:*}" "$chat_id")
+    read -r token next_offset <<< "$replacement"
+    if [[ $token == "$previous" ]]; then printf 'This token is already configured.\n'; return; fi
+    [[ $(service_status executor) == running* ]] || fail 'Start Executor before changing the Telegram token.'
+    journal_idle || fail 'Some orders are still being reconciled. Retry later.'
+    saved_settings=$(mktemp .env.token-backup.XXXXXXXX)
+    cp -- .env "$saved_settings"
+    old_offset=
+    trap rollback_token EXIT
+    compose stop executor >/dev/null 2>&1 || fail 'Could not stop Executor.'
+    journal_idle || fail 'An order needs reconciliation.'
+    if [[ -n $next_offset ]]; then
+        old_offset=$(db -Atc 'select telegram_offset from executor_owner where singleton')
+        [[ $old_offset =~ ^[0-9]+$ ]] || fail 'Could not read the Telegram offset.'
+        set_bot_offset "$next_offset"
+    fi
+    save_setting EXECUTOR_TELEGRAM_TOKEN "$token"
+    restart_executor >/dev/null 2>&1 || fail 'Executor did not restart with the new token.'
+    trap - EXIT
+    rm -- "$saved_settings"
+    printf 'Telegram bot token updated. Send /menu to your bot.\n'
 }
 mark_verifying() {
     if [[ ! -s $backup && -f $verifying ]]; then
@@ -52,12 +213,25 @@ finish_verification() {
     rm -f -- "$verifying"
     sync -f .executor-update
 }
+remove_superseded() {
+    # A confirmed update needs only its own image and the backup made for it.
+    local reference
+    if [[ -s $backup ]]; then
+        find backups -maxdepth 1 -type f \( -name 'executor.????????.dump' -o -name '.dump.????????' \) \
+            ! -path "$backup" -delete
+    fi
+    # A release can be downloaded again. An image built from source stays with its owner.
+    [[ $image == *@sha256:* ]] || return 0
+    docker image ls --digests --format '{{.Repository}}@{{.Digest}}' "${image%@*}" | while read -r reference; do
+        [[ ${reference#*@} == "${image#*@}" ]] || quiet docker image rm "$reference"
+    done
+}
 resume_installed() {
     local already_verifying=false
     [[ ! -f $verifying ]] || already_verifying=true
     rm -f -- "$backup"
     mark_verifying
-    EXECUTOR_IMAGE="$installed_image" compose up -d --no-deps --no-build --wait --wait-timeout 60 executor || \
+    EXECUTOR_IMAGE="$installed_image" restart_executor || \
         fail "$1 The previous version could not restart. Run update again to retry."
     [[ $already_verifying == true ]] || finish_verification
     fail "$1 The previous version is running."
@@ -87,10 +261,17 @@ check_migration_history() {
 }
 
 # The signed installer supplies the channel. Source builds do not inherit it.
-EXECUTOR_RELEASE_URL= EXECUTOR_RELEASE_KEY=
+EXECUTOR_RELEASE_URL=''
+EXECUTOR_RELEASE_KEY=''
+if [[ $# == 1 && $1 == auto-update ]]; then
+    [[ -n ${signed_release_key:-} ]] || fail 'Automatic updates require the signed installer.'
+    automatic=true
+    set -- update
+fi
 if [[ $# == 4 && $1 == bootstrap && -n ${signed_release_key:-} ]]; then
     [[ $EUID == 0 ]] || fail 'Run the installer with sudo.'
-    EXECUTOR_RELEASE_URL=$signed_release_url EXECUTOR_RELEASE_KEY=$signed_release_key EXECUTOR_ENGINE_URL=$3
+    EXECUTOR_RELEASE_URL=${signed_release_url:?Missing signed release URL}
+    EXECUTOR_RELEASE_KEY=$signed_release_key EXECUTOR_ENGINE_URL=$3
     IFS= read -rp 'Owner ID from Spreadex: ' EXECUTOR_OWNER
     [[ $EXECUTOR_OWNER =~ ^[1-9][0-9]{0,18}$ ]] || fail 'Invalid owner ID.'
     [[ ! -L $directory ]] || fail 'The installation directory must be a regular directory.'
@@ -101,22 +282,24 @@ else
     case "$#:${1:-}" in
         2:install|2:update|1:update|1:restore) action=$1 image=${2:-} ;;
         1:add-account|[13]:rotate-account|[13]:recheck-account|[13]:disconnect-account) action=account ;;
-        1:enable|1:disable) action=$1 ;;
-        *) fail 'Usage: manage.sh install IMAGE | add-account | rotate-account | recheck-account | disconnect-account | disable | enable | update [IMAGE] | restore' ;;
+        1:enable|1:disable|1:status|1:change-token) action=$1 ;;
+        *) fail 'Usage: manage.sh install IMAGE | status | change-token | add-account | rotate-account | recheck-account | disconnect-account | disable | enable | update [IMAGE] | restore' ;;
     esac
 fi
 
 # The owner must be able to stop a running Executor even during an interactive wizard.
-if [[ $action != disable ]]; then lock_installation; fi
+if [[ $action != disable && $action != status ]]; then lock_installation; fi
 [[ ! -L .env ]] || fail 'The installation settings must be a regular file.'
 [[ ! -L .executor-update ]] || fail 'Update state must be a local directory.'
-mkdir -p -m 755 .executor-update
+if [[ $action != status ]]; then mkdir -p -m 755 .executor-update; fi
+token_reader=(secret_input.py)
+if [[ -n ${signed_token_reader:-} ]]; then token_reader=(-c "$signed_token_reader"); fi
 pending=.executor-update/pending
 verifying=.executor-update/verifying
 phase=
 backup=
 target_image=
-if [[ $action != disable && ( -f $pending || -f $verifying ) ]]; then
+if [[ $action != disable && $action != status && ( -f $pending || -f $verifying ) ]]; then
     [[ $action == update || $action == restore ]] || fail 'An update was interrupted. Run update or restore.'
     phase=$verifying
     [[ ! -f $pending ]] || phase=$pending
@@ -132,6 +315,8 @@ fi
 if [[ $action != install && -z $installed_image ]]; then
     fail 'Complete the initial installation first.'
 fi
+if [[ $action == status ]]; then show_status; exit; fi
+if [[ $action == change-token ]]; then change_token; exit; fi
 if [[ $action == enable || $action == disable ]]; then
     compose exec -T executor spreadex-executor "$action"
     exit
@@ -151,6 +336,13 @@ if [[ $1 == install || $1 == update ]]; then
            $EXECUTOR_RELEASE_KEY == "$signed_release_key" ]] || fail 'The release settings differ from the signed installer.'
         require_digest "$installed_image"
         if [[ -n $phase ]]; then require_digest "$target_image"; fi
+        if $automatic; then
+            [[ -f .executor-update/timer ]] || exit 0
+            preference=$(auto_update_setting) || fail 'Could not read the auto-update setting from Executor.'
+            [[ $preference == on ]] || exit 0
+            # Systemd continues an unfinished update in a minute.
+            trap '[[ ! -f $pending && ! -f $verifying ]] || exit 75' EXIT
+        fi
     fi
 fi
 [[ ! -L engine.pub && ( -f engine.pub || $1 == bootstrap && -z $installed_image ) ]] || \
@@ -158,7 +350,14 @@ fi
 
 if [[ $action == install ]]; then
     export COMPOSE_PROGRESS=quiet
-    printf 'Preparing Spreadex Executor...\n'
+    printf '\nSpreadex Executor\n'
+    if [[ -n $installed_image ]]; then
+        printf 'Existing installation detected. Keeping your version, settings and data.\n'
+    elif [[ -f .env ]]; then
+        printf 'Resuming installation with your saved settings.\n'
+    fi
+    install_stage=0
+    install_step 'Preparing environment'
     if [[ $PWD == "$directory" ]]; then
         [[ ! -e $shortcut && ! -L $shortcut || $shortcut -ef manage.sh ]] || fail "$shortcut is already in use."
     fi
@@ -182,6 +381,7 @@ if [[ $1 == bootstrap ]]; then
     require_digest "$image"
     packages=()
     apt_options=(--yes)
+    command -v python3 >/dev/null || packages+=(python3)
     if command -v docker >/dev/null; then
         apt_options+=(--no-install-recommends)
     else
@@ -220,13 +420,14 @@ elif [[ $action == update && -z $image ]]; then
         fi
     fi
     image=${image:-$retry_image}
-    if [[ -z $image ]]; then
+    if [[ -z $image || ( -z $phase && $image == "$installed_image" ) ]]; then
         printf 'No newer compatible release is available.\n'
         exit 0
     fi
 fi
 [[ $image =~ ^[a-zA-Z0-9./:@_-]+$ && ${image##*/} == *:* && ${image##*:} != latest ]] || \
     fail 'Use a versioned executor image.'
+if [[ $action == install ]]; then printf '✓\n'; fi
 fetch_image "$image"
 
 if [[ $1 == bootstrap && -z $installed_image ]]; then
@@ -238,16 +439,23 @@ if [[ $1 == bootstrap && -z $installed_image ]]; then
     mv -T -- "$scratch/manage.sh" manage.sh
 fi
 
+if [[ $action == install ]]; then
+    printf '✓\n'
+    if [[ -f .env ]]; then
+        install_step 'Checking saved settings and Telegram pairing'
+    else
+        install_step 'Configuring server and verifying Telegram bot'
+    fi
+    printf '\n'
+fi
 created_settings=false
 if [[ ! -f .env ]]; then
     owner=${EXECUTOR_OWNER:-} ip=${EXECUTOR_DIRECT_IP:-}
-    url=${EXECUTOR_ENGINE_URL:-} token=${EXECUTOR_TELEGRAM_TOKEN:-}
+    url=${EXECUTOR_ENGINE_URL:-}
     if [[ -z $owner ]]; then read -rp 'Owner ID: ' owner; fi
     if [[ -z $ip ]]; then read -rp 'Server static IPv4: ' ip; fi
     if [[ -z $url ]]; then read -rp 'Engine WSS URL: ' url; fi
-    if [[ -z $token ]]; then read -rsp 'Telegram bot token: ' token; printf '\n'; fi
     [[ $url == wss://?* && $url != *[[:space:]\$\#]* ]] || fail 'Invalid Engine WSS URL.'
-    check_bot_token "$token"
     docker run --rm --network none --entrypoint python "$image" -I -c '
 from ipaddress import IPv4Address
 from sys import argv
@@ -269,6 +477,7 @@ try:
 except ValueError:
     raise SystemExit("Invalid Engine WSS URL.")
 ' "$owner" "$ip" "$url"
+    token=$(verified_bot_token)
     admin_password=$(openssl rand -hex 32)
     runtime_password=$(openssl rand -hex 32)
     settings=$(mktemp .env.XXXXXXXX)
@@ -289,8 +498,16 @@ runtime_password=$(setting EXECUTOR_POSTGRES_RUNTIME_PASSWORD)
 unset EXECUTOR_POSTGRES_ADMIN_PASSWORD EXECUTOR_POSTGRES_RUNTIME_PASSWORD \
       EXECUTOR_ENGINE_URL EXECUTOR_TELEGRAM_TOKEN EXECUTOR_RELEASE_URL EXECUTOR_RELEASE_KEY
 export EXECUTOR_IMAGE="$image"
-printf 'Starting PostgreSQL...\n'
-quiet compose up -d --wait --wait-timeout 90 postgres
+# An unattended check must never recreate the running database before
+# confirming the owner is idle. It can only use the existing service.
+if ! $automatic; then
+    if [[ $created_settings == true ]]; then
+        database_step
+    else
+        printf 'Starting PostgreSQL...\n'
+    fi
+    quiet compose up -d --wait --wait-timeout 90 postgres
+fi
 
 maintenance() {
     local database_oid
@@ -321,17 +538,21 @@ if [[ $action == install ]]; then
             [[ -z $current_schema ]] || check_migration_history
         fi
     fi
-    if [[ $chat_linked != t ]]; then
-        replacement_token=
-        if [[ $created_settings == false && -t 0 ]]; then
-            read -rsp 'Telegram bot token (press Enter to keep the saved token): ' replacement_token
-            printf '\n'
-            [[ -z $replacement_token ]] || check_bot_token "$replacement_token"
+    replacement_token=
+    if [[ $created_settings == false ]]; then
+        if [[ $chat_linked == t ]]; then
+            printf 'Telegram is already linked.\n'
+        else
+            saved_token=$(setting EXECUTOR_TELEGRAM_TOKEN)
+            replacement_token=$(EXECUTOR_TELEGRAM_TOKEN="$saved_token" verified_bot_token --saved)
         fi
+        database_step
+    fi
+    if [[ $chat_linked != t ]]; then
         if [[ -n $installed_image && -n $installed_owner ]]; then
             quiet compose stop executor
         fi
-        if [[ -n $replacement_token && $replacement_token != "$(setting EXECUTOR_TELEGRAM_TOKEN)" ]]; then
+        if [[ -n $replacement_token && $replacement_token != "$saved_token" ]]; then
             token_replaceable=t
             if [[ -n $installed_owner ]]; then
                 # A different bot has its own update queue.
@@ -352,12 +573,16 @@ if [[ $action == install ]]; then
     if [[ -z $installed_image ]]; then
         [[ $(db_schema) == "$expected_schema" ]] || fail 'Initial database migration is incomplete. Run the installer again.'
     fi
-    db -q -v password="$runtime_password" <<'SQL'
+    # Passwords go through stdin, never through process arguments.
+    db -q <<SQL
+\set password $runtime_password
 SELECT format('CREATE ROLE executor_runtime LOGIN PASSWORD %L', :'password')
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'executor_runtime')
 \gexec
 REVOKE CONNECT ON DATABASE executor FROM PUBLIC;
 GRANT CONNECT ON DATABASE executor TO executor_runtime;
+-- A repeat GRANT reports existing membership. Keep warnings and errors visible.
+SET client_min_messages = warning;
 GRANT nda_executor TO executor_runtime;
 SQL
 else
@@ -379,6 +604,7 @@ else
         if [[ $phase != "$pending" || ! -s $backup ]]; then
             if ! journal_idle; then
                 [[ $phase != "$pending" ]] || resume_installed 'An order needs reconciliation.'
+                if $automatic; then exit 75; fi
                 fail 'Some orders are still being reconciled. Run the update again later.'
             fi
         fi
@@ -398,8 +624,34 @@ else
         fi
         state=$(mktemp .executor-update/pending.XXXXXXXX)
         printf '%s %s %s\n' "$backup" "$previous_image" "$image" > "$state"
+        # Flush the file before requesting the short restart window. Only
+        # the published name blocks startup or requires manual recovery.
+        sync "$state"
+        window=
+        # After an interruption only a connected Executor can be trading.
+        if $automatic && { [[ -z $phase ]] || connected; }; then
+            # Start measuring on the host before Docker exec. This includes
+            # its return trip and never compares clocks across containers.
+            started=$(monotonic_ns)
+            window=$(compose exec -T executor spreadex-executor prepare-update) || {
+                result=$?
+                rm -f -- "$state" "$backup"
+                exit "$result"
+            }
+            if [[ ! $window =~ ^[1-9][0-9]{0,18}$ ]]; then
+                rm -f -- "$state" "$backup"
+                fail 'Invalid restart window from Executor.'
+            fi
+        fi
         mv -- "$state" "$pending"
-        sync -f "$pending"
+        sync .executor-update
+        if [[ -n $window ]]; then
+            if ! now=$(monotonic_ns) || (( now - started >= window )); then
+                rm -- "$pending" "$backup"
+                sync .executor-update
+                exit 75
+            fi
+        fi
         compose stop executor
         if [[ ! -s $backup ]]; then
             journal_idle || resume_installed 'An order needs reconciliation.'
@@ -446,8 +698,13 @@ if [[ -f $pending ]]; then
     mark_verifying
 fi
 
-printf 'Starting Spreadex Executor...\n'
-if ! quiet compose up -d --no-deps --no-build --wait --wait-timeout 60 executor; then
+if [[ $action == install ]]; then
+    printf '✓\n'
+    install_step 'Starting Spreadex Executor'
+else
+    printf 'Starting Spreadex Executor...\n'
+fi
+if ! quiet restart_executor; then
     [[ $action == install ]] && fail 'Executor could not start. Check docker compose logs executor.'
     fail 'Executor could not start. Retry update or restore the previous compatible image.'
 fi
@@ -455,13 +712,20 @@ if [[ $action == install ]]; then
     public_key=$(compose exec -T executor cat /var/lib/nda-runtime/identity/identity.pub)
     [[ -n $public_key ]] || fail 'Executor did not return a public key.'
     if [[ $PWD == "$directory" ]]; then
+        # Only the signed Install command for this exact image may refresh the host CLI.
+        if [[ $1 == bootstrap && $installed_image == "$2" ]] && ! cmp -s "$script" manage.sh; then
+            install -m 0700 "$script" "$scratch/manage.sh"
+            mv -T -- "$scratch/manage.sh" manage.sh
+            printf 'Updated the local spreadex command.\n'
+        fi
         chmod u+x manage.sh
         [[ $shortcut -ef manage.sh ]] || ln -sT -- "$PWD/manage.sh" "$shortcut"
+        if [[ $1 == bootstrap && $image == "$2" ]]; then install_timer; fi
         add_account='sudo spreadex add-account'
     else
         printf -v add_account 'cd %q && sudo bash manage.sh add-account' "$PWD"
     fi
-    printf '\nSpreadex Executor is running.\n'
+    printf '✓\n\n✓ Spreadex Executor is running.\n'
     step=1
     if [[ -n $pairing ]]; then
         printf '\n1. TELEGRAM — Send the entire line below to your personal bot in a private chat.\n'
@@ -472,7 +736,7 @@ if [[ $action == install ]]; then
     printf 'Select Register server, then complete Activation with the Telegram code.\n\n%s\n' "$public_key"
     printf '\n%d. VPS TERMINAL — After activation, run this command to add an exchange.\n\n%s\n' "$((step+1))" "$add_account"
 else
-    for attempt in {1..30}; do
+    for _ in {1..30}; do
         engine_enabled=$(db -Atc "select coalesce((to_jsonb(o)->>'engine_enabled')::boolean, true) from executor_owner o where singleton")
         health_args=()
         [[ $engine_enabled != t ]] || health_args=(--connected)
@@ -484,6 +748,7 @@ else
             else
                 printf 'Executor running. Spreadex access remains disabled.\n'
             fi
+            [[ $action != update ]] || remove_superseded || :
             exit 0
         fi
         sleep 1
