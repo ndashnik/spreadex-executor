@@ -188,6 +188,8 @@ class Channel:
             await self.close()
 
     def _pending_limit(self, work: str) -> int:
+        if work == "view":
+            return self.normal_pending // 2  # a slow venue's balances leave room for commands
         return self.max_pending if work == "protect" else self.normal_pending
 
     async def call(self, domain: str, method: str, payload: dict):

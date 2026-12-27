@@ -10,6 +10,7 @@ from executor.adapters.verification import (
     CredentialPolicyViolation,
     CredentialVerificationError,
     CredentialVerificationUnavailable,
+    market_refusal,
 )
 from executor.budget import VenueBudget
 from executor.execution import (
@@ -17,7 +18,7 @@ from executor.execution import (
 )
 
 __all__ = ["BINANCE_ALPHA_SESSION_EXPIRED", "CredentialPolicyViolation", "CredentialVerificationError",
-           "CredentialVerificationUnavailable", "verify_adapter"]
+           "CredentialVerificationUnavailable", "market_refusal", "verify_adapter"]
 
 _VERIFY_TIMEOUT_SEC = 15.0
 

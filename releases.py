@@ -21,17 +21,11 @@ from yarl import URL
 from executor.channel import signed_frame, verified_frame
 from executor.connection import load_identity, public_identity, validate_endpoint
 from executor.protocol import PROTOCOL_VERSION, GuardProtocolError
+from executor.updates import release_version
 
 _PURPOSE = "spreadex-executor-releases"
 _MAX_INDEX_BYTES = 64 * 1024
-_VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}")
-
-
-def _version(text):
-    if not isinstance(text, str) or not _VERSION.fullmatch(text):
-        raise ValueError("expected a stable release version")
-    return tuple(map(int, text.split(".")))
 
 
 def _releases(body):
@@ -44,7 +38,7 @@ def _releases(body):
     for release in body["releases"]:
         if not isinstance(release, dict) or set(release) != {"version", "protocol", "image"}:
             raise ValueError("invalid release")
-        number = _version(release["version"])
+        number = release_version(release["version"])
         if (number in seen or type(release["protocol"]) is not int or release["protocol"] < 1
                 or not isinstance(release["image"], str) or not _IMAGE.fullmatch(release["image"])):
             raise ValueError("invalid release")
@@ -53,7 +47,7 @@ def _releases(body):
 
 
 def select_release(raw, public_key, *, installed=None):
-    current = _version(installed) if installed is not None else ()
+    current = release_version(installed) if installed is not None else ()
     body = verified_frame(raw, public_key)
     eligible = [(number, release) for number, release in _releases(body)
                 if number > current and release["protocol"] in body["protocols"]]
@@ -136,6 +130,7 @@ def build_installer(index, key, *, installer_url, release_url, engine_url, engin
     token_reader = (source / "secret_input.py").read_text(encoding="utf-8")
     header = (
         "#!/usr/bin/env bash\n"
+        f"readonly signed_installer_version={release['version']}\n"
         f"readonly signed_release_url={shlex.quote(release_url)}\n"
         f"readonly signed_release_key={encoded(publisher.public_bytes_raw())}\n"
         f"readonly signed_token_reader={shlex.quote(token_reader)}\n"

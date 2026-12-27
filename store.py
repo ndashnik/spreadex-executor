@@ -72,7 +72,7 @@ from executor.protocol import (
     result_payload,
 )
 from executor.rollback import plan_rollback, rollback_credit
-from executor.verification import BINANCE_ALPHA_SESSION_EXPIRED
+from executor.verification import BINANCE_ALPHA_SESSION_EXPIRED, market_refusal
 
 _NONCE_CONNECTION: ContextVar[object | None] = ContextVar("guard_nonce_connection", default=None)
 _TEMPORARY_VERIFICATION_ISSUES = ("service_unavailable", "rate_limited")
@@ -2172,13 +2172,8 @@ class GuardStore:
                 ):
                     raise GuardPublicError("withdrawal_permission_unverified",
                                            exchange=account["exchange"], account_id=account_id)
-                markets = {
-                    str(market)
-                    for market in verification.get("markets", ())
-                }
-                if str(leg.get("market") or "") not in markets:
-                    raise GuardPublicError("trading_permission_missing",
-                                           exchange=account["exchange"], account_id=account_id)
+                if (code := market_refusal(verification, str(leg.get("market") or ""))) is not None:
+                    raise GuardPublicError(code, exchange=account["exchange"], account_id=account_id)
             # One live deal owns an account position: the venue reports one
             # net position, so a second deal could not tell whose it is.
             positions = [

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from fractions import Fraction
 from typing import Any
@@ -25,6 +26,7 @@ from executor.execution import (
     RejectClass,
 )
 from executor.instructions import LegMargin
+from executor.models import MARKET_SPOT, LegKey
 
 
 def parse_leverage(value: object) -> int:
@@ -99,6 +101,18 @@ def spot_market_min_notional(filters: Mapping[str, Mapping[str, Any]]) -> float:
     return float(minimum.get("minNotional", 0) or 0)
 
 
+def zero_fill_reason(status: object, filled: float = 0.0) -> str | None:
+    """Only explicit terminal statuses, never arbitrary venue text."""
+    if filled or not isinstance(status, str):
+        return None
+    status = status.lower()
+    if status in ("expired", "expired_in_match"):
+        return "expired"
+    if status in ("cancelled", "canceled", "mmp_canceled"):
+        return "cancelled"
+    return None
+
+
 def parse_nonnegative_quantity(value: object) -> float | None:
     """Parse a required venue quantity without inventing a missing zero."""
     if value is None or isinstance(value, bool) or value == "":
@@ -108,6 +122,12 @@ def parse_nonnegative_quantity(value: object) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) and parsed >= 0.0 else None
+
+
+async def spot_funds(adapter, leg: LegKey) -> float | None:
+    """The free quote asset, which a spot account holds like any other coin."""
+    coin = replace(leg, market=MARKET_SPOT, base_asset=leg.quote_asset)
+    return (await adapter.position_snapshot(coin)).available_qty
 
 
 def parse_position_leverage(value: object) -> float:
@@ -262,15 +282,23 @@ def maximum_order_qty(
 
 
 def minimum_order_notional(meta: InstrumentMeta | None, side: str) -> Decimal:
-    """Price-independent quote minimum, including the native BUY budget grid."""
+    """Quote required to plan a sale or encode a native BUY budget."""
     if meta is None:
         return Decimal(0)
     minimum = Decimal(str(meta.min_notional))
+    if side == "sell" and meta.market_sell_min_buffer_pct:
+        return minimum * (1 + Decimal(str(meta.market_sell_min_buffer_pct)) / 100)
     if side == "buy" and meta.market_buy_quote_step is not None:
         step = Decimal(str(meta.market_buy_quote_step))
         # A smaller positive budget would be sent as zero after flooring.
         minimum = max(step, (minimum / step).to_integral_value(rounding=ROUND_CEILING) * step)
     return minimum
+
+
+def _order_price_mode(meta: InstrumentMeta, side: str) -> str:
+    # A MARKET sale has no enforceable limit price. Rounding the estimate
+    # up like a SELL limit would overstate its executable quote value.
+    return "floor" if side == "buy" or meta.market_sell_min_buffer_pct else "ceil"
 
 
 def minimum_order_qty(
@@ -281,20 +309,23 @@ def minimum_order_qty(
     reduce_only: bool,
     position_qty: float | None = None,
 ) -> float:
-    """Smallest on-grid quantity accepted at this exact limit price.
+    """Smallest on-grid quantity at the planned price, including sale headroom.
 
     A full-close waiver needs the live position and an exact encoding on
     the venue's closing grid. A rounded order cannot prove a full close.
     """
     if meta is None:
         return 0.0
-    price_mode = "floor" if side == "buy" else "ceil"
-    snapped_price = snap(limit_price, order_price_tick(meta, limit_price), price_mode)
+    snapped_price = snap(limit_price, order_price_tick(meta, limit_price), _order_price_mode(meta, side))
     step = Decimal(str(meta.qty_step))
     lot_minimum = max(step, Decimal(str(meta.min_qty)))
     floor = (lot_minimum / step).to_integral_value(rounding=ROUND_CEILING) * step
     exempt = reduce_only and meta.min_notional_reduce_only == "exempt"
     quote_minimum = minimum_order_notional(meta, side)
+    # Slippage on a one-tick bid can leave a positive sub-tick estimate.
+    # A market sale sends no price, so keep that conservative estimate.
+    if side == "sell" and meta.market_sell_min_buffer_pct and snapped_price == 0:
+        snapped_price = limit_price
     if not exempt and quote_minimum > 0 and snapped_price > 0.0:
         required = quote_minimum / Decimal(str(snapped_price))
         required = (
@@ -320,11 +351,14 @@ def inventory_dust(
     rounded = snap(qty, meta.qty_step)
     if rounded < minimum_order_qty(meta, "sell", 0.0, reduce_only=False):
         return True
-    return (
-        bid is not None and math.isfinite(bid) and bid > 0
-        and (max_usd is None or Decimal(str(qty)) * Decimal(str(bid)) <= Decimal(str(max_usd)))
-        and rounded < minimum_order_qty(meta, "sell", bid, reduce_only=False)
-    )
+    if bid is None or not math.isfinite(bid) or bid <= 0:
+        return False
+    if max_usd is not None and Decimal(str(qty)) * Decimal(str(bid)) > Decimal(str(max_usd)):
+        return False
+    if meta.market_sell_min_buffer_pct:
+        # Planning headroom must never retire inventory the venue can sell.
+        return Decimal(str(rounded)) * Decimal(str(bid)) < Decimal(str(meta.min_notional))
+    return rounded < minimum_order_qty(meta, "sell", bid, reduce_only=False)
 
 
 def entry_validator(prepared: InstrumentMeta, read_cached: Callable[[], InstrumentMeta]) -> Callable[[], None]:
@@ -371,9 +405,8 @@ def prepare_order(
     full_close = reduce_only and qty == position_qty and meta.allows_full_close_exemption(qty)
     qty_step = meta.position_step if full_close else meta.qty_step
     snapped_qty = snap(qty, qty_step, "floor")
-    price_mode = "floor" if side == "buy" else "ceil"
     price_tick = order_price_tick(meta, limit_price)
-    snapped_price = snap(limit_price, price_tick, price_mode)
+    snapped_price = snap(limit_price, price_tick, _order_price_mode(meta, side))
     if snapped_qty <= 0:
         return "0", to_wire(snapped_price, price_tick), ExecutionResult.rejected(
             RejectClass.SIZE_LIMIT, f"qty {qty:.10g} below lot step {qty_step:.10g}",
@@ -397,6 +430,9 @@ def prepare_order(
         position_qty=position_qty,
     )
     if snapped_qty < minimum_qty:
+        if side == "sell" and meta.market_sell_min_buffer_pct and snapped_qty >= max(meta.qty_step, meta.min_qty):
+            return to_wire(snapped_qty, qty_step), to_wire(snapped_price, price_tick), ExecutionResult.rejected(
+                RejectClass.MARKET_MIN_NOTIONAL, "market_min_notional", client_order_id)
         notional = snapped_qty * snapped_price
         reason = (
             f"notional {notional:.6g} below venue minimum "

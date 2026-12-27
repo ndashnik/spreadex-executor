@@ -17,7 +17,6 @@ to the exchange. You control it through your personal Telegram bot.
 We recommend a server in Tokyo to reduce network latency between your VPS and Spreadex.
 
 Executor connects to Spreadex over outbound WSS and needs no inbound port.
-Pilot access is by invitation.
 
 ## From installation to your first trade
 
@@ -109,7 +108,9 @@ Pilot access is by invitation.
 
 6. Set up a trade on the website. Unless it fits your approval limits (see below),
    your personal bot asks for confirmation. Check both accounts, instruments,
-   and sizes. The message keeps the terms and your decision.
+   sizes, and the **price ratio**. With `1:1`, Executor compares prices directly.
+   With `1:1000`, it multiplies the first instrument’s price (🟢) by 1000
+   before comparing prices. The message keeps the terms and your decision.
 
    - **Approve** in the bot authorizes the request. If the website is still
      waiting, it continues automatically. Approval does not guarantee a fill.
@@ -326,13 +327,20 @@ applies to each exchange. If the amounts differ, the bot shows each amount
 next to its matching color.
 
 Executor reconnects automatically. Your personal bot stays silent during
-disconnects and recoveries. Once Spreadex enables notices for a new protocol,
-your bot asks you to update on the first connection attempt that confirms
-your Executor uses an outdated protocol.
-If [auto-update](#updating-and-moving-to-another-vps) is on, you can wait for
-the next check. To update manually, run the command from the message on your VPS. If the message
-contains no command, follow
-the [update instructions for your installation](#updating-and-moving-to-another-vps).
+disconnects and recoveries. It can notify you about new releases. Compatible
+updates are optional. If your protocol is outdated, update to reconnect.
+
+For an official installation, run `sudo spreadex update` on your VPS when no
+orders are being processed. If the message also mentions **Install**, check
+the updated version with `sudo spreadex status`. If it matches the message,
+run **Install** from the linked release with your existing Owner ID to refresh
+the management commands on your VPS. If a newer version was installed, use
+**Install** only from that version's release once it is published.
+With [auto-update](#updating-and-moving-to-another-vps) on, the bot waits for the new image.
+If the server keeps requesting a protocol update for 20 minutes, your personal bot
+prompts you once to check `sudo spreadex status`. After the image updates, the bot
+still tells you if you need to run **Install**.
+For a source build, follow the [manual update instructions](#updating-and-moving-to-another-vps).
 
 If you have an open position and trading notifications enabled, the Spreadex
 bot warns you after 5 minutes offline and tells you when the connection returns.
@@ -386,8 +394,9 @@ does not respond, run `sudo spreadex status` on your VPS. Then select
   Leverage changes within the configured limit need no confirmation.
 
   Connecting an existing position always requires your confirmation in the
-  personal bot, regardless of your limits. Check both exchanges, pairs and
-  accounts. Connecting a position does not consume the allowance for new openings.
+  personal bot, regardless of your limits. Check both exchanges, pairs,
+  accounts, and the price ratio. Connecting a position does not consume the
+  allowance for new openings.
 
 - **🌐 Language** switches the bot between English, Russian, Spanish,
   Japanese, Ukrainian, and Hindi. The bot starts in your Telegram language,
@@ -594,11 +603,11 @@ Install `python3`, `docker.io` and `docker-compose-v2` on Ubuntu. From the relea
 directory on your VPS, run:
 
 ```bash
-sudo docker build --pull --no-cache --platform linux/amd64 -t spreadex-executor:0.1.3 .
+sudo docker build --pull --no-cache --platform linux/amd64 -t spreadex-executor:0.1.4 .
 ```
 
 Save `engine.pub` from the same trusted GitHub release in that directory and
-run `sudo bash manage.sh install spreadex-executor:0.1.3`. Enter the Owner ID from
+run `sudo bash manage.sh install spreadex-executor:0.1.4`. Enter the Owner ID from
 **Set up your own server**, your VPS IPv4 address, the WSS address from the
 release and your Telegram bot token. Link your bot, register the public key and
 activate the server as described above.

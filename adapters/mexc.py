@@ -70,8 +70,10 @@ from executor.adapters.quant import (
     parse_fees,
     parse_leverage,
     parse_nonnegative_quantity,
+    zero_fill_reason,
     positive_filter_value,
     prepare_order,
+    spot_funds,
 )
 from executor.adapters.rest import (
     MexcFuturesRest,
@@ -80,7 +82,7 @@ from executor.adapters.rest import (
     SendFn,
     TransportError,
 )
-from executor.adapters.verification import verify_mexc
+from executor.adapters.verification import balance_read_error, verify_mexc
 from executor.capacity import add_qty, scale_qty
 from executor.common.public_errors import MARKET_API_UNSUPPORTED
 from executor.execution import (
@@ -152,6 +154,7 @@ _FUT_TERMINAL = {3, 4, 5}
 
 # Futures reject codes, all provoked live.
 _FUT_CLASSES: dict[str, RejectClass] = {
+    "402": RejectClass.PERMISSION,          # the API key has expired
     "500": RejectClass.PERMISSION,          # returned for an invalid API key
     PERP_RATE_LIMIT_CODE: RejectClass.RATE_LIMIT,
     "513": RejectClass.PERMISSION,          # Request-Time outside the ±10min window
@@ -269,7 +272,8 @@ class MexcAdapter:
         status, body = await self._rest.signed("GET", "/api/v3/account")
         balances = body.get("balances") if isinstance(body, dict) else None
         if status != 200 or not isinstance(balances, list):
-            raise TransportError(f"mexc spot balance failed: HTTP {status}")
+            raise balance_read_error("mexc spot balance", status,
+                                     denied=classify(*_code_msg(status, body)) is RejectClass.PERMISSION)
         row = next(
             (
                 item for item in balances
@@ -282,6 +286,16 @@ class MexcAdapter:
         available = _num(row.get("free"))
         total = add_qty(available, _num(row.get("locked")))
         return PositionSnapshot(total, None, available)
+
+    async def available_funds(self, leg: LegKey):
+        if leg.market != MARKET_PERP:
+            return await spot_funds(self, leg)
+        status, body = await self._fut.signed("GET", "/api/v1/private/account/assets")
+        if not _fut_ok(status, body):
+            # Only the venue's own code names a refused key: 500 is also a plain HTTP outage.
+            raise TransportError(f"mexc futures balance failed: HTTP {status}",
+                                 reject_class=classify_futures(body.get("code"), ""))
+        return next((row["availableBalance"] for row in body["data"] if row["currency"] == leg.quote_asset), 0)
 
     async def _perp_position(self, leg: LegKey) -> PositionSnapshot:
         row = await self._perp_position_row(leg)
@@ -828,7 +842,8 @@ class MexcAdapter:
             )
         if filled <= 0:
             return ExecutionResult(0.0, None, requested_qty=requested,
-                             client_order_id=rcid, exchange_order_id=oid)
+                             client_order_id=rcid, exchange_order_id=oid,
+                             reject_reason=zero_fill_reason(row.get("status")))
         # The venue ships both the Binance misspelling and the correct one.
         quote = _num(row.get("cummulativeQuoteQty")) or _num(row.get("cumulativeQuoteQty"))
         fees = {}
@@ -897,7 +912,8 @@ class MexcAdapter:
             )
         if contracts == 0:
             return ExecutionResult(0.0, None, requested_qty=requested,
-                             client_order_id=rcid, exchange_order_id=oid)
+                             client_order_id=rcid, exchange_order_id=oid,
+                             reject_reason="cancelled" if str(row.get("state")) == "4" else None)
         if contract_size is None:
             contract_size = await self._require_contract_size(leg)
         filled = scale_qty(contracts, contract_size)

@@ -35,7 +35,7 @@ import re
 import shlex
 import time
 import urllib.parse
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
@@ -51,7 +51,7 @@ from executor.adapters.dispatch import (
 )
 from executor.adapters.egress import EgressLink
 from executor.adapters.private_venues import LISTEN_KEY_RENEW_SEC
-from executor.adapters.quant import prepare_order
+from executor.adapters.quant import prepare_order, zero_fill_reason
 from executor.adapters.rest import (
     BinanceAlphaRest,
     check_catalog_limit,
@@ -1488,6 +1488,7 @@ class BinanceAlphaAdapter:
             client_order_id=client_order_id,
             exchange_order_id=state.order_id,
             unknown=not state.confirmed,
+            reject_reason=zero_fill_reason(state.status, filled) if state.confirmed else None,
         )
 
     def _state_fees(self, leg: LegKey, state: _OrderState) -> tuple[ExecutionFee, ...]:
@@ -1568,6 +1569,7 @@ class BinanceAlphaAdapter:
                 client_order_id=client_order_id,
                 exchange_order_id=order_id,
                 unknown=status not in _TERMINAL,
+                reject_reason=zero_fill_reason(status, filled),
             )
         return result
 
@@ -1590,6 +1592,73 @@ class BinanceAlphaAdapter:
             _order_term(quantity),
         )
 
+    async def available_funds(self, leg: LegKey):
+        self._require_leg(leg)
+        row = await self._payment_asset(leg.quote_asset)
+        return sum(free for _, free in self._payment_wallets(row))
+
+    async def _payment_asset(self, asset: str) -> dict:
+        """The asset's row in the wallets a buy can be paid from; empty if none holds it."""
+        reply = await self._rest.request(
+            "POST",
+            _PAYMENT_ASSETS_PATH,
+            body={
+                "includeWallets": [wallet for _, wallet in _PAYMENT_WALLETS],
+                "includeEq": False,
+            },
+        )
+        status, body = reply
+        try:
+            check_binance_alpha_session(status, body)
+        except CredentialVerificationError as exc:
+            raise NotSentError(str(exc), reject_class=RejectClass.PERMISSION) from exc
+        except CredentialVerificationUnavailable as exc:
+            rate_limited = status in {418, 429}
+            raise NotSentError(
+                str(exc),
+                reject_class=RejectClass.RATE_LIMIT if rate_limited else RejectClass.ROUTE_UNAVAILABLE,
+                retry_after_sec=reply.retry_after_sec if rate_limited else None,
+            ) from exc
+        if (
+            status != 200
+            or not isinstance(body, dict)
+            or body.get("success") is not True
+        ):
+            raise TransportError(f"Alpha payment balances unavailable: HTTP {status}")
+        rows = body.get("data")
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict)
+            or not isinstance(row.get("asset"), str)
+            or not row["asset"]
+            for row in rows
+        ):
+            raise TransportError("Alpha payment balances have an invalid shape")
+        matches = [row for row in rows if row["asset"] == asset]
+        if len(matches) > 1:
+            raise TransportError("Alpha payment balances contain duplicate quote assets")
+        return matches[0] if matches else {}
+
+    @staticmethod
+    def _payment_wallets(row: dict) -> Iterator[tuple[str, Decimal]]:
+        """Each wallet's free amount in spending order, read only as far as it is needed."""
+        if not row:
+            return
+        for field, wallet in _PAYMENT_WALLETS:
+            if field not in row:
+                raise TransportError("Alpha payment balance is missing a wallet")
+            balance = row[field]
+            if balance is None:
+                continue  # The asset is not held in this wallet.
+            try:
+                available = _decimal(balance.get("free") if isinstance(balance, dict) else None)
+            except ValueError as exc:
+                raise TransportError(
+                    "Alpha payment balance has an invalid free quantity"
+                ) from exc
+            if available < 0:
+                raise TransportError("Alpha payment balance has a negative free quantity")
+            yield wallet, available
+
     async def _place_payload(
         self,
         leg: LegKey,
@@ -1600,70 +1669,18 @@ class BinanceAlphaAdapter:
         quantity = _decimal(qty_wire)
         price = _decimal(price_wire)
         if side == "BUY":
-            reply = await self._rest.request(
-                "POST",
-                _PAYMENT_ASSETS_PATH,
-                body={
-                    "includeWallets": [wallet for _, wallet in _PAYMENT_WALLETS],
-                    "includeEq": False,
-                },
-            )
-            status, body = reply
-            try:
-                check_binance_alpha_session(status, body)
-            except CredentialVerificationError as exc:
-                raise NotSentError(str(exc), reject_class=RejectClass.PERMISSION) from exc
-            except CredentialVerificationUnavailable as exc:
-                rate_limited = status in {418, 429}
-                raise NotSentError(
-                    str(exc),
-                    reject_class=RejectClass.RATE_LIMIT if rate_limited else RejectClass.ROUTE_UNAVAILABLE,
-                    retry_after_sec=reply.retry_after_sec if rate_limited else None,
-                ) from exc
-            if (
-                status != 200
-                or not isinstance(body, dict)
-                or body.get("success") is not True
-            ):
-                raise TransportError(f"Alpha payment balances unavailable: HTTP {status}")
-            rows = body.get("data")
-            if not isinstance(rows, list) or any(
-                not isinstance(row, dict)
-                or not isinstance(row.get("asset"), str)
-                or not row["asset"]
-                for row in rows
-            ):
-                raise TransportError("Alpha payment balances have an invalid shape")
-            matches = [row for row in rows if row["asset"] == leg.quote_asset]
-            if len(matches) > 1:
-                raise TransportError("Alpha payment balances contain duplicate quote assets")
-
+            row = await self._payment_asset(leg.quote_asset)
             remaining = quantity * price
             payments = []
-            if matches:
-                row = matches[0]
-                for field, wallet in _PAYMENT_WALLETS:
-                    if field not in row:
-                        raise TransportError("Alpha payment balance is missing a wallet")
-                    balance = row[field]
-                    if balance is None:
-                        continue  # The asset is not held in this wallet.
-                    try:
-                        available = _decimal(balance.get("free") if isinstance(balance, dict) else None)
-                    except ValueError as exc:
-                        raise TransportError(
-                            "Alpha payment balance has an invalid free quantity"
-                        ) from exc
-                    if available < 0:
-                        raise TransportError("Alpha payment balance has a negative free quantity")
-                    amount = min(available, remaining)
-                    if amount > 0:
-                        payments.append({
-                            "amount": format(amount, "f"), "paymentWalletType": wallet,
-                        })
-                        remaining -= amount
-                    if remaining == 0:
-                        break
+            for wallet, available in self._payment_wallets(row):
+                amount = min(available, remaining)
+                if amount > 0:
+                    payments.append({
+                        "amount": format(amount, "f"), "paymentWalletType": wallet,
+                    })
+                    remaining -= amount
+                if remaining == 0:
+                    break
             if remaining > 0:
                 raise NotSentError(
                     f"Insufficient available {leg.quote_asset} in Spot and Funding",

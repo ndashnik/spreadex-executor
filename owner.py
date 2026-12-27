@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 import time
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
@@ -25,6 +27,10 @@ from executor.protocol import (
     portion_orders,
     scope_payload,
 )
+from executor.updates import UpdateNotice, recorded_version
+
+# Leave time for the offline confirmation and the host's ten-minute update cycle.
+AUTO_UPDATE_NOTICE_DELAY_SEC = 20 * 60
 
 
 @dataclass
@@ -68,6 +74,7 @@ class OwnerControl:
         if engine_enabled:
             self.engine_enabled.set()
         self.channel = None
+        self._check_release = asyncio.Event()
         self._reset_update_notice()
         self.send_placement_code = None
         self.send_leverage_request = None
@@ -84,6 +91,10 @@ class OwnerControl:
         if self._update_timer is None or not self._update_timer.is_file():
             return None
         return (self.guard.guard_settings.key_directory / "auto-update").is_file()
+
+    @property
+    def installer_version(self) -> str | None:
+        return recorded_version(self._update_timer) if self._update_timer else None
 
     def set_auto_update(self, enabled: bool) -> None:
         if self.auto_update is None or time.monotonic() < self._update_until:
@@ -134,19 +145,51 @@ class OwnerControl:
     def on_connect(self, channel):
         self.channel = channel
         self._reset_update_notice()
+        self._check_release.set()
+
+    async def watch_releases(self):
+        """Read the latest approval after reconnect, then once a minute on the signed channel."""
+        while True:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._check_release.wait(), timeout=60)
+            self._check_release.clear()
+            channel = self.channel
+            try:
+                if channel is None or not channel.can_report:
+                    continue
+                reply = await channel.call("maintenance", "update_notice", {})
+                if self.channel is channel and not channel.closed and reply.get("ok") is True:
+                    self.on_update_notice(reply["result"])
+            except (ConnectionError, TimeoutError):
+                pass
+            except Exception as exc:
+                # An advisory request must never stop the supervised trading process.
+                logging.getLogger(__name__).warning("release check failed type=%s", type(exc).__name__)
+
+    def on_update_notice(self, data: dict | None):
+        # The signed protocol requirement stands even if its optional details
+        # are absent or unreadable. Never reuse a previous release's link.
+        self.update_notice = None
+        if data is None or not self.engine_enabled.is_set():
+            return
+        try:
+            self.update_notice = UpdateNotice(**data)
+        except (TypeError, ValueError):
+            logging.getLogger(__name__).warning("invalid executor release announcement")
 
     def _reset_update_notice(self):
+        self.update_notice: UpdateNotice | None = None
         self._update_required_since: float | None = None
         self._offline_restart_allowed = False
-        self.update_notified = False
+        self.notified_update_modes: set[bool] = set()
 
     def on_connection_error(self, reason: str):
         if reason != "update_required" or not self.engine_enabled.is_set():
+            self.update_notice = None
             self._update_required_since = None
             self._offline_restart_allowed = False
             return
-        # The first signed rejection is enough to notify the owner. Only an
-        # unattended restart without a session needs a later confirmation.
+        # A later signed rejection must confirm the offline restart window.
         now = time.monotonic()
         if self._update_required_since is None:
             self._update_required_since = now
@@ -154,12 +197,18 @@ class OwnerControl:
 
     @property
     def update_notice_due(self) -> bool:
-        return self._update_required_since is not None and not self.update_notified
+        if self._update_required_since is None:
+            return False
+        automatic = self.auto_update is True
+        return automatic not in self.notified_update_modes and (
+            not automatic or time.monotonic() - self._update_required_since >= AUTO_UPDATE_NOTICE_DELAY_SEC
+        )
 
     async def on_disconnect(self):
         if self.engine_enabled.is_set():
             telemetry.count("disconnects")
         self.channel = None
+        self.update_notice = None
 
     def _connection_status(self) -> dict:
         return dict(engineEnabled=self.engine_enabled.is_set(), connected=self.connected)

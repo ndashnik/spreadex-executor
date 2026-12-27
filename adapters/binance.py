@@ -31,7 +31,9 @@ from executor.adapters.quant import (
     parse_leverage,
     parse_margin_settings,
     parse_nonnegative_quantity,
+    zero_fill_reason,
     prepare_order,
+    spot_funds,
 )
 from executor.adapters.rest import (
     REQUEST_LIFETIME_SEC,
@@ -250,6 +252,15 @@ class BinanceAdapter:
         total = add_qty(available, float(row.get("locked") or 0.0))
         return PositionSnapshot(total, None, available, source_time_ms=int(body.get("updateTime") or 0) or None)
 
+    async def available_funds(self, leg: LegKey):
+        if leg.market != MARKET_PERP:
+            return await spot_funds(self, leg)
+        status, rows = await self._fut.signed("GET", "/fapi/v3/balance")
+        if status != 200 or not isinstance(rows, list):
+            raise TransportError(f"binance futures balance failed: HTTP {status}",
+                                 reject_class=classify(rows.get("code"), str(rows.get("msg", ""))) if isinstance(rows, dict) else None)
+        return next((row["availableBalance"] for row in rows if row["asset"] == leg.quote_asset), 0)
+
     # ---- metadata ----
 
     async def refresh_instruments(self, legs: Iterable[LegKey]) -> None:
@@ -453,7 +464,7 @@ class BinanceAdapter:
             client_order_id=cid,
             exchange_order_id=order_id,
             unknown=not terminal,
-            reject_reason="spot order is not terminal" if not terminal else None,
+            reject_reason=zero_fill_reason(body.get("status"), executed) if terminal else "spot order is not terminal",
             # The matching time of a placed order; an order query's updateTime
             # may be a later expiry, not a fill the balance reflects.
             filled_at_ms=int(body.get("transactTime") or 0) or None,
@@ -480,7 +491,8 @@ class BinanceAdapter:
             executed, avg if executed > 0 else None, requested_qty=requested,
             client_order_id=cid, exchange_order_id=order_id,
             unknown=not terminal or executed > 0,
-            reject_reason=None if terminal and executed <= 0 else "futures order price is not in the reply",
+            reject_reason=(zero_fill_reason(body.get("status")) if terminal and not executed
+                           else "futures order price is not in the reply"),
             needs_fill_time=terminal and executed > 0,
         )
 

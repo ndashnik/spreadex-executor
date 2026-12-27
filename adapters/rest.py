@@ -78,6 +78,15 @@ _guard_venue_write: ContextVar[tuple[bool, Callable[[], None] | None]] = Context
 )
 
 
+# What a log may keep of a refusal: a numeric code or a one-word label.
+_LOGGED_VENUE_CODE = re.compile(r"-?[0-9]{1,12}|[A-Za-z_]{1,64}")
+
+
+def venue_code(body: dict) -> object:
+    """The venue's own code of a refusal, under whichever name the venue gives it."""
+    return body.get("code", body.get("retCode", body.get("label", body.get("error"))))
+
+
 def _retry_after_sec(value: str | None) -> float | None:
     if not value:
         return None
@@ -186,10 +195,12 @@ class NotSentError(TransportError):
         reject_class: RejectClass = RejectClass.ROUTE_UNAVAILABLE,
         retry_after_sec: float | None = None,
         budget: dict | None = None,
+        window: tuple | None = None,
     ) -> None:
         super().__init__(message, reject_class=reject_class)
         self.retry_after_sec = retry_after_sec
         self.budget = budget  # structured cause of a local budget refusal
+        self.window = window  # the full request window, if that is the cause
 
     @property
     def is_budget_wait(self) -> bool:
@@ -442,8 +453,12 @@ class RestClient:
                             or f"transport:{type(exc.__cause__ or exc).__name__}")
                     raise
                 timing["status"] = result.status
-                if guarded_write and result.status >= 400:
-                    note_submission_error(submission_http_error(result.status, result.body))
+                if result.status >= 400:
+                    code = venue_code(result.body) if isinstance(result.body, dict) else None
+                    if code is not None and _LOGGED_VENUE_CODE.fullmatch(str(code)):
+                        timing["venue_code"] = str(code)
+                    if guarded_write:
+                        note_submission_error(submission_http_error(result.status, result.body))
                 self._meter.observe(method, url, result, budget_params, budget_body)
                 if self._warmup is not None:
                     self._warmup.last_used = time.monotonic()
@@ -805,7 +820,6 @@ class OkxRest(RestClient):
     order-level rejects arrive as code "1" + data[0].sCode/sMsg."""
 
     BASE = "https://www.okx.com"
-    CANCEL_ORDER_PATH = "/api/v5/trade/cancel-order"
 
     def __init__(self, api_key: str, api_secret: str, passphrase: str,
                  send: SendFn | None = None, base: str | None = None, *, meter: Meter) -> None:
@@ -843,12 +857,7 @@ class OkxRest(RestClient):
             "OK-ACCESS-PASSPHRASE": self._passphrase,
             "Content-Type": "application/json",
         }
-        return _http_result(
-            await self._request(
-                method, f"{self.base}{endpoint}", headers, payload or None,
-                requires_authority=path != self.CANCEL_ORDER_PATH,
-            )
-        )
+        return _http_result(await self._request(method, f"{self.base}{endpoint}", headers, payload or None))
 
 
 class PhemexRest(RestClient):

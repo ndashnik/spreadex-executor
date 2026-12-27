@@ -16,8 +16,9 @@ Revoke the key on the exchange or end the Binance session used for Binance Alpha
 
 Executor uses the credentials to make direct requests to the exchange. Over the
 trading connection, Spreadex sees the exchange, account label and ID, permission
-check results, managed positions, and order fills. Exchange credentials stay on
-your VPS. For a refused order, Spreadex receives its category and a known error
+check results, managed positions, and order fills. While the trading panel is
+open, Spreadex also receives the selected account's available balance to show it
+to you. Exchange credentials stay on your VPS. For a refused order, Spreadex receives its category and a known error
 code; the exchange's error text stays on the VPS.
 
 Executor sends metrics on VPS resource usage, latency, and order execution

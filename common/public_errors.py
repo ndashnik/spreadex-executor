@@ -8,6 +8,7 @@ RATE_LIMITED = "rate_limited"
 
 CREDENTIAL_PERMISSION_ERRORS = (
     "account_read_permission_missing",
+    "futures_not_activated",
     "trading_permission_missing",
     "withdrawal_permission_enabled",
     "withdrawal_permission_unverified",

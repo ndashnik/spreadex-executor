@@ -226,6 +226,8 @@ def _status(pending, order, state=None, reason=None):
     reason = str(reason or "")
     if not filled and reason not in _NO_MATCH and (state == "REJECTED" or reason in _REJECTS):
         result = replace(result, reject_class=classify_reject(reason, reason, _REJECTS), reject_reason=reason)
+    elif not filled:
+        result = replace(result, reject_reason="ioc_no_match" if reason in _NO_MATCH else "cancelled")
     return result, True
 
 
@@ -375,6 +377,9 @@ class KrakenAdapter:
         if size is None or side not in ("long", "short") or price is None:
             raise TransportError("kraken returned an ambiguous position")
         return PositionSnapshot(size if side == "long" else -size, price)
+
+    async def available_funds(self, leg: LegKey):
+        return (await self._read("accounts"))["accounts"]["flex"]["availableMargin"]
 
     async def read_margin(self, leg: LegKey) -> PositionLeverage:
         body = await self._read("leveragepreferences")
@@ -551,7 +556,7 @@ class KrakenAdapter:
                 pending = replace(pending, unknown=False, reject_reason=None)
             return pending, terminal
         if state in _NO_MATCH:
-            return replace(pending, unknown=False, reject_reason=None), True
+            return replace(pending, unknown=False, reject_reason="ioc_no_match"), True
         if state in _REJECTS:
             return replace(pending, unknown=False, reject_class=_REJECTS[state], reject_reason=state), True
         return pending, False

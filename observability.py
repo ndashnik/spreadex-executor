@@ -208,6 +208,8 @@ def _emit(stage: str, started: float, fields: dict, *, force: bool = False,
         if isinstance(retry_after, (int, float)) and math.isfinite(retry_after):
             fields["retry_after_ms"] = round(retry_after * 1000, 3)
         if isinstance(budget := getattr(error, "budget", None), dict):
+            if budget.get("work") == "view":
+                return  # a screen's read takes its turn again; nothing failed
             fields["budget"] = budget
     failed = "error_type" in fields or fields.get("status", 0) >= failure_status
     level = logging.WARNING if failed else logging.INFO

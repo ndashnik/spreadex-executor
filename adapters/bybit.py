@@ -33,6 +33,7 @@ from executor.adapters.quant import (
     parse_position_leverage,
     positive_filter_value,
     prepare_order,
+    spot_funds,
 )
 from executor.adapters.rest import BybitRest, NotSentError, SendFn, TransportError
 from executor.adapters.verification import verify_bybit
@@ -142,6 +143,15 @@ class BybitAdapter:
         response_ms = body.get("time")
         return rows, response_ms if type(response_ms) is int and response_ms > 0 else None
 
+    async def _wallet(self, coin: str) -> dict:
+        status, body = await self._rest.signed(
+            "GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": coin})
+        account = _first_row(body) if _ok(status, body) else None
+        if account is None:
+            raise TransportError(f"bybit wallet balance failed: HTTP {status}",
+                                 reject_class=classify(*_code_msg(status, body)))
+        return account
+
     async def position_snapshot(self, leg: LegKey) -> PositionSnapshot:
         if leg.market == MARKET_PERP:
             rows, response_ms = await self._linear_positions(leg)
@@ -174,24 +184,15 @@ class BybitAdapter:
                                     liquidation_price=bybit_liquidation_price(liquidation),
                                     liquidation_stamp=response_ms)
 
-        status, body = await self._rest.signed(
-            "GET",
-            "/v5/account/wallet-balance",
-            {"accountType": "UNIFIED", "coin": leg.base_asset},
-        )
-        account = _first_row(body) if _ok(status, body) else None
-        coins = account.get("coin") if isinstance(account, dict) else None
+        account = await self._wallet(leg.base_asset)
         row = next(
             (
-                item for item in (coins or [])
+                item for item in (account.get("coin") or [])
                 if str(item.get("coin") or "").upper()
                 == leg.base_asset.upper()
             ),
             None,
         )
-        if account is None:
-            raise TransportError(f"bybit wallet balance failed: HTTP {status}",
-                                 reject_class=classify(*_code_msg(status, body)))
         if row is None:
             return PositionSnapshot(0.0, None, 0.0)
         total = max(
@@ -201,6 +202,17 @@ class BybitAdapter:
         )
         available = max(0.0, add_qty(total, -float(row.get("locked") or 0.0)))
         return PositionSnapshot(total, None, available)
+
+    async def available_funds(self, leg: LegKey):
+        if leg.market != MARKET_PERP:
+            return await spot_funds(self, leg)
+        account = await self._wallet(leg.quote_asset)
+        if account["totalAvailableBalance"] != "":
+            return account["totalAvailableBalance"]
+        # Isolated margin has no account-wide amount: the coin itself is spent.
+        coin = next((row for row in account["coin"] if row["coin"] == leg.quote_asset), None)
+        return 0 if coin is None else float(coin["walletBalance"]) - sum(
+            float(coin[used] or 0) for used in ("totalPositionIM", "totalOrderIM", "locked", "bonus"))
 
     # ---- metadata ----
 
@@ -426,10 +438,11 @@ class BybitAdapter:
                           order_id: str | None) -> ExecutionResult:
         oid = order_id or str(row.get("orderId") or "") or None
         rcid = str(row.get("orderLinkId") or cid)
+        price_limited = row.get("rejectReason") == "EC_ReachMarketPriceLimit"
         if str(row.get("orderStatus")) == "Rejected":
             return replace(
                 ExecutionResult.rejected(classify(None, str(row.get("rejectReason") or "")),
-                                         f"rejected: {row.get('rejectReason')}", rcid),
+                                         "market_price_limit" if price_limited else f"rejected: {row.get('rejectReason')}", rcid),
                 exchange_order_id=oid,
             )
         filled = parse_nonnegative_quantity(row.get("cumExecQty"))
@@ -441,7 +454,9 @@ class BybitAdapter:
             )
         if filled <= 0:
             reason = None
-            if str(row.get("orderStatus")) in TERMINAL_ORDER_STATUSES:
+            if price_limited:
+                reason = "market_price_limit"
+            elif str(row.get("orderStatus")) in TERMINAL_ORDER_STATUSES:
                 reason = " ".join(f"{key}={value}" for key in ("orderStatus", "cancelType", "rejectReason")
                                   if (value := diagnostic_name(row.get(key))))
             return ExecutionResult(0.0, None, requested_qty=requested,

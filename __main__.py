@@ -162,9 +162,10 @@ async def run():
         # must not leave a partially constructed list of unowned tasks.
         connection = dict(**connection_settings(settings, owner_id), handler=owner.remote,
             on_connect=owner.on_connect, on_disconnect=owner.on_disconnect,
-            stop=stop, enabled=owner.engine_enabled, on_connection_error=owner.on_connection_error)
+            stop=stop, enabled=owner.engine_enabled, on_connection_error=owner.on_connection_error,
+            on_update_notice=owner.on_update_notice)
         await guard.router.assign(owner_id)
-        jobs = [maintenance, bot.run, partial(run_outbound, **connection)]
+        jobs = [maintenance, bot.run, owner.watch_releases, partial(run_outbound, **connection)]
         server = GuardSocketServer(settings.control_socket, owner.local)
         if os.environ.get("EXECUTOR_PILOT_METRICS") == "1":
             from executor import telemetry
@@ -295,6 +296,7 @@ _ACCOUNT_CHECK_MESSAGES = {
     "api_wallet_unrecognized": "Check that the exchange has approved this API wallet.",
     "binance_alpha_session_expired": "Copy a fresh Binance Alpha browser request and try again.",
     "credential_check_failed": "Check the credentials, permissions and the exchange IP whitelist.",
+    "futures_not_activated": "Activate futures on the exchange, fund the futures account and try again.",
     "input_invalid": "Check the account name and the required credential fields.",
     "not_found": "This account is no longer available. Run the command again to refresh the list.",
     "rate_limited": "The exchange check was rate limited. Wait a moment and try again.",

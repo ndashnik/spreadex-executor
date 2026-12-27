@@ -49,7 +49,9 @@ from executor.adapters.quant import (
     parse_fees,
     parse_leverage,
     parse_nonnegative_quantity,
+    zero_fill_reason,
     prepare_order,
+    spot_funds,
 )
 from executor.adapters.rest import BitgetRest, HttpResult, NotSentError, SendFn, TransportError, check_catalog_limit
 from executor.adapters.verification import (
@@ -757,6 +759,17 @@ class BitgetAdapter:
     async def position_snapshot(self, leg: LegKey) -> PositionSnapshot:
         return await (await self._dialect()).position(leg)
 
+    async def available_funds(self, leg: LegKey):
+        # A unified account pays for either market with the coin's one balance.
+        if leg.market != MARKET_PERP or (await self._dialect()).mode == MODE_UNIFIED:
+            return await spot_funds(self, leg)
+        status, body = await self._rest.signed(
+            "GET", "/api/v2/mix/account/account",
+            {"symbol": leg.raw_symbol, "productType": _PRODUCT_TYPE, "marginCoin": leg.quote_asset})
+        if not _ok(status, body):
+            raise TransportError(f"bitget futures balance failed: HTTP {status}", reject_class=_refusal_class(body))
+        return min(float(body["data"][limit]) for limit in ("crossedMaxAvailable", "isolatedMaxAvailable"))
+
     async def read_margin(self, leg: LegKey) -> LegMargin | None:
         api = await self._dialect()
         row = _active_margin_position(await api.position_rows(leg), leg)
@@ -1023,7 +1036,8 @@ class BitgetAdapter:
                              reject_reason=f"invalid terminal {api.fill_field}")
         if filled <= 0:
             return ExecutionResult(0.0, None, requested_qty=requested,
-                             client_order_id=cid, exchange_order_id=oid)
+                             client_order_id=cid, exchange_order_id=oid,
+                             reject_reason=zero_fill_reason(_order_state(row)))
         return ExecutionResult(
             filled_qty=filled, avg_price=avg, requested_qty=requested,
             fees=tuple(ExecutionFee(coin, amount) for coin, amount in fees.items()),

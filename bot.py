@@ -9,7 +9,10 @@ import re
 import secrets
 from contextlib import suppress
 from decimal import Decimal
+from functools import cache
 from html import escape
+from importlib.metadata import version
+from pathlib import Path
 
 import aiohttp
 
@@ -18,6 +21,7 @@ from executor.common.availability import AvailabilityLog, failure_reason
 from executor.instructions import AUTO_APPROVAL_DAILY_LIMITS, LEVERAGE_MAX
 from executor.models import MARKET_PERP, MARKET_SPOT, exchange_name
 from executor.protocol import GuardPublicError
+from executor.updates import UpdateNotice, recorded_version, release_version
 
 TOKEN_CONFLICT = "token_conflict"
 UPDATE_REQUIRED = "update_required"
@@ -69,9 +73,9 @@ def panel_text(status, language) -> str:
     return "\n".join((link, deals, limits))
 
 
-def _approval_number(value, language: str) -> str:
+def _approval_number(value, language: str, *, group_thousands: bool = True) -> str:
     # Never round two distinct limits to the same displayed amount.
-    number = format(Decimal(str(value)), ",f").replace(",", " ")
+    number = format(Decimal(str(value)), ",f" if group_thousands else "f").replace(",", " ")
     if "." in number:
         number = number.rstrip("0").rstrip(".")
     return number.replace(".", ",") if language in {"ru", "uk", "es"} else number
@@ -134,8 +138,10 @@ def approval_text(row, language) -> str:
         if role in margin:
             venue = f"{marker} {exchange}" if same_exchange else exchange
             leverage.append(f"{t['leverage'].format(exchange=venue)}: <b>{margin[role]['leverage']}x</b>")
+    ratio = _approval_number(row["anchor"]["value"], language, group_thousands=False)
+    ratio_line = f"{t['price_ratio']}: <b>1:{ratio}</b>"
     if params is None:
-        return "\n".join(lines)
+        return "\n".join((*lines, "", ratio_line))
 
     left, right = (_approval_amount(row, role, language) for role in ("buy", "sell"))
     shared = left == right and not same_exchange
@@ -151,10 +157,40 @@ def approval_text(row, language) -> str:
         unit = "$" if params["size"]["unit"] == "usd" else " / ".join(dict.fromkeys(
             _card_field(leg["baseAsset"]) for leg in (buy, sell)))
         portion = f"{t['max_portion']}: <b>{_approval_number(params['orderLimit'], language)} {unit}</b>"
-    lines.extend(["", f"{size}: <b>{amount}</b>", *leverage,
+    lines.extend(["", f"{size}: <b>{amount}</b>", *leverage, ratio_line,
                   f"{t['entry_spread']}: <b>{spread}%</b>",
                   f"{t['slippage']}: <b>{slippage}%</b>", portion])
     return "\n".join(lines)
+
+
+@cache
+def _installed_version() -> str:
+    return version("spreadex-executor")
+
+
+def release_message(notice: UpdateNotice, t, *, installed: str, installer: str | None,
+                    automatic: bool, official: bool | None, required: bool) -> str | None:
+    update, install = notice.steps(installed, installer, automatic=automatic, official=official is True)
+    if not (update or install):
+        return None
+    title = ("update_mandatory" if required else "update_available") if update else "update_installed"
+    parts = [f"<b>{t[title].format(version=notice.version)}</b>"]
+    if notice.description:
+        parts.append(escape(notice.description, quote=False))
+    parts.append(t["update_when"])
+    if update:
+        if official:
+            parts.append("<code>sudo spreadex update</code>")
+        elif official is False:
+            parts.extend([t["update_source"], "<code>sudo bash manage.sh update IMAGE</code>"])
+    if install:
+        if update:
+            # The signed channel can already contain a newer image than this announcement.
+            parts.append("<code>sudo spreadex status</code>")
+            parts.append(t["update_check"].format(version=notice.version))
+        url = f"https://github.com/ndashnik/spreadex-executor/releases/tag/v{notice.version}"
+        parts.append(t["update_install"].format(link=f'<a href="{url}">{t["update_release"]}</a>'))
+    return "\n\n".join(parts)
 
 
 class OwnerBot:
@@ -163,6 +199,8 @@ class OwnerBot:
             raise ValueError("a local Telegram bot token is required")
         self.owner, self.token = owner, token
         self.release_updates = release_updates
+        self._announced: tuple[int, ...] | None = None
+        self._pending_marker: tuple[Path, str] | None = None
         self.session = None
         # Keep a decided ID (None) until the journal stops returning it.
         self.notified: dict[str, str | None] = {}
@@ -530,19 +568,75 @@ class OwnerBot:
                         self.notified.pop(data)
                     raise
         await self._notify_alpha_session(chat, t)
-        if self.owner.update_notice_due:
-            # A reconnect during delivery must be free to reset the notice.
-            self.owner.update_notified = True
-            try:
-                notice = t[UPDATE_REQUIRED]
+        await self._notify_update(chat, t)
+        # A disk failure must retry only the write, even if the notice is gone.
+        if self._pending_marker is not None:
+            marker, announced = self._pending_marker
+            temporary = marker.with_suffix(".tmp")
+            temporary.write_text(announced, encoding="ascii")
+            temporary.replace(marker)
+            self._pending_marker = None
+
+    async def _notify_update(self, chat, t):
+        notice = self.owner.update_notice
+        due = self.owner.update_notice_due
+        if notice is None and not due:
+            return
+        automatic = self.owner.auto_update is True
+        # A rejected protocol requires a newer image. An inapplicable release
+        # must neither hide the warning nor suggest installing an older version.
+        if (notice is not None and self.owner.channel is None
+                and (automatic
+                     or release_version(notice.version) <= release_version(_installed_version()))):
+            if not due:
+                return
+            notice = None
+        # Switching modes during an outage can require different instructions.
+        # Keep the current outage's set even if Telegram outlives a reconnect.
+        if due:
+            notified = self.owner.notified_update_modes
+            notified.add(automatic)
+        try:
+            if due and automatic:
+                # Do not mark the release announced. Install may still be due after restart.
+                await self._send_notice(chat, t["auto_update_pending"], "status")
+                return
+            if notice is None:
+                message = t[UPDATE_REQUIRED]
                 command = "update" if self.release_updates else None
                 if self.release_updates is False:
-                    notice += f"\n{t['update_source']}"
+                    message += f"\n{t['update_source']}"
                     command = "update IMAGE"
-                await self._send_notice(chat, notice, command)
-            except Exception:
-                self.owner.update_notified = False
-                raise
+                await self._send_notice(chat, message, command)
+                return
+            await self._notify_release(chat, t, notice)
+            # Do not consume an announcement received during Telegram I/O.
+            if self.owner.connected and self.owner.update_notice is notice:
+                self.owner.update_notice = None
+        except Exception:
+            if due:
+                notified.discard(automatic)
+            raise
+
+    async def _notify_release(self, chat, t, notice):
+        # One owner, one notification loop, one durable high-water mark. Failed
+        # Telegram sends must be retryable; an image restart must not resend.
+        marker = self.owner.guard.guard_settings.key_directory / "announced-release"
+        if self._announced is None:
+            saved = recorded_version(marker)
+            self._announced = release_version(saved) if saved else ()
+        target = release_version(notice.version)
+        if self._announced >= target:
+            return
+        message = release_message(notice, t, installed=_installed_version(),
+                                  installer=self.owner.installer_version if notice.install_since else None,
+                                  automatic=self.owner.auto_update is True, official=self.release_updates,
+                                  required=self.owner.channel is None)
+        if message is None:
+            return
+        await self.send(chat, message, parse_mode="HTML")
+        self._announced = target
+        self._pending_marker = marker, notice.version
 
     async def _notify_alpha_session(self, chat, t):
         store = self.owner.guard.store

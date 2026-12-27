@@ -64,6 +64,7 @@ from executor.adapters.quant import (
     parse_leverage,
     prepare_order,
     snap,
+    spot_funds,
 )
 from executor.adapters.rest import NotSentError, SendFn, TransportError
 from executor.adapters.verification import approving_account, verify_hyperliquid
@@ -156,7 +157,14 @@ def classify(message: str) -> RejectClass:
 
 
 def _reject_reason(reject: RejectClass, message: str) -> str:
-    return OPEN_INTEREST_LIMIT if reject is RejectClass.SYMBOL_REDUCE_ONLY else message
+    if reject is RejectClass.SYMBOL_REDUCE_ONLY:
+        return OPEN_INTEREST_LIMIT
+    if reject is RejectClass.PRICE_LIMIT:
+        if message == "oracleRejected" or "too far from oracle" in message.lower():
+            return "oracle_price_limit"
+        if message == "tickRejected" or "divisible by tick size" in message.lower():
+            return "invalid_price_tick"
+    return message
 
 
 def _rejected(message: str, client_order_id: str | None) -> ExecutionResult:
@@ -211,7 +219,9 @@ def order_execution(order: dict, status: str) -> tuple[float, bool, RejectClass 
     if status == "openInterestCapCanceled" and remaining > 0:
         return filled, terminal, None if filled else RejectClass.SYMBOL_REDUCE_ONLY, OPEN_INTEREST_LIMIT
     reject = None
-    if filled == 0 and status != "iocCancelRejected":
+    if filled == 0 and status == "iocCancelRejected":
+        return filled, terminal, None, "ioc_no_match"
+    if filled == 0:
         reject = _ORDER_STATUS_REJECTS.get(status, RejectClass.OTHER if rejected else None)
     return filled, terminal, reject, _reject_reason(reject, status) if reject else None
 
@@ -286,7 +296,7 @@ class HyperliquidAdapter:
 
     async def verify_credentials(self) -> dict:
         result = await verify_hyperliquid(self._rest, self.signer_address)
-        self.pin_master_address(result["remoteAccountId"])
+        self.pin_remote_account(result["remoteAccountId"])
         return result
 
     # ---- account identity ----
@@ -310,7 +320,7 @@ class HyperliquidAdapter:
             self._master = master
         return self._master
 
-    def pin_master_address(self, master: str) -> None:
+    def pin_remote_account(self, master: str) -> None:
         """Adopt the account the verifier proved, so trading never re-derives it."""
         self._master = master
 
@@ -357,6 +367,13 @@ class HyperliquidAdapter:
             return PositionSnapshot(0.0, None)
         qty, entry, liquidation = matches[0]
         return PositionSnapshot(qty, entry, liquidation_price=parse_liquidation_price(liquidation))
+
+    async def available_funds(self, leg: LegKey):
+        if leg.market != MARKET_PERP:
+            return await spot_funds(self, leg)
+        # The side that could also close a position counts it as available:
+        # the smaller one is the free collateral, in every account mode.
+        return min(map(float, (await self._active_asset(leg))["availableToTrade"]))
 
     # ---- metadata ----
 
@@ -417,10 +434,15 @@ class HyperliquidAdapter:
 
     # ---- account setup ----
 
-    async def read_margin(self, leg: LegKey) -> LegMargin:
+    async def _active_asset(self, leg: LegKey) -> dict:
         master = await self.master_address()
         status, body = await self._rest.info({"type": "activeAssetData", "user": master, "coin": leg.raw_symbol})
-        data = body.get("leverage") if status == 200 and isinstance(body, dict) and body.get("coin") == leg.raw_symbol else None
+        if status != 200 or not isinstance(body, dict) or body.get("coin") != leg.raw_symbol:
+            raise TransportError(f"hyperliquid activeAssetData failed: HTTP {status}")
+        return body
+
+    async def read_margin(self, leg: LegKey) -> LegMargin:
+        data = (await self._active_asset(leg)).get("leverage")
         if not isinstance(data, dict) or data.get("type") not in {"cross", "isolated"}:
             raise TransportError("hyperliquid leverage is unconfirmed")
         return LegMargin(data["type"], parse_leverage(data.get("value")))
@@ -587,7 +609,7 @@ class HyperliquidAdapter:
             if _IOC_NO_MATCH in str(error).lower():
                 # Accepted and expired with nothing filled — the canary case.
                 return ExecutionResult(0.0, None, requested_qty=requested,
-                                 client_order_id=client_order_id)
+                                 client_order_id=client_order_id, reject_reason="ioc_no_match")
             return _rejected(str(error), client_order_id)
         filled = entry.get("filled")
         if isinstance(filled, dict):

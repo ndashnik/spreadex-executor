@@ -6,7 +6,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from contextlib import AsyncExitStack, nullcontext, suppress
+from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -37,6 +37,7 @@ from executor.adapters.private_venues import (
 from executor.adapters.quant import inventory_dust
 from executor.adapters.rest import NotSentError, TransportError
 from executor.budget import PortionBudget, VenueBudget
+from executor.cache import AsyncTTLCache
 from executor.capacity import add_qty, exact
 from executor.command import command_deadline, command_is_current, finish_cleanup
 from executor.common.position_change import same_quantity
@@ -138,6 +139,7 @@ from executor.store import (
     InstrumentOpenRestricted,
     RemoteAccountChangedError,
     _KeyedLocks,
+    _TEMPORARY_VERIFICATION_ISSUES,
     require_confirmed_position_ledger,
 )
 from executor.verification import (
@@ -145,6 +147,7 @@ from executor.verification import (
     CredentialPolicyViolation,
     CredentialVerificationError,
     CredentialVerificationUnavailable,
+    market_refusal,
     verify_adapter,
 )
 
@@ -233,6 +236,14 @@ def _venue_unavailable_error(exc: Exception, exchange: str, *, account_id: str |
         account_id=account_id,
         retry_after_seconds=getattr(exc, "retry_after_sec", None) if limited else None,
     )
+
+
+@contextmanager
+def _venue_unavailable(exchange: str):
+    try:
+        yield
+    except (CredentialVerificationUnavailable, TransportError) as exc:
+        raise _venue_unavailable_error(exc, exchange) from exc
 
 
 def _leg_margin(grant: Mapping[str, object], leg_role: str) -> LegMargin | None:
@@ -338,6 +349,10 @@ class ExecutionGuard:
         self.router = router_type(self)
         # Account → whether a newer reason to recheck arrived during its check.
         self._account_rechecks: dict[str, bool] = {}
+        self._form_checks = AsyncTTLCache[str, dict | GuardPublicError](
+            self._load_form_check, ttl_sec=guard_settings.reverify_cache_sec,
+            load_context=lambda: VenueBudget.context("trade"),
+        )
 
     def dispatch_allowed(self):
         return True
@@ -356,9 +371,12 @@ class ExecutionGuard:
             await finish_cleanup(self.router.close())
         finally:
             try:
-                await self.adapters.close()
+                await finish_cleanup(asyncio.gather(self.positions.close(), self._form_checks.close()))
             finally:
-                await self.market_reader.close()
+                try:
+                    await self.adapters.close()
+                finally:
+                    await self.market_reader.close()
 
     async def _reservation_price(
         self,
@@ -571,7 +589,7 @@ class ExecutionGuard:
     async def _ready_account(self, user_id: int, method: str, account: dict, *, verify: bool) -> dict:
         """The account a user's deal is about to use, or why it cannot be used.
 
-        Preview uses stored evidence only. An explicit action with `verify`
+        Without `verify` only stored evidence decides. An explicit action with it
         may heal an account in attention or prove an active account's key
         through the existing verification cache.
         """
@@ -786,27 +804,55 @@ class ExecutionGuard:
             more = len(page) < len(attempts) or len(attempts) == 50
             return {**result, "attempts": page,
                     "nextAfter": page[-1]["id"] if more and page else None}
-        if method in ("preview_instrument", "preview_taker_fee"):
+        if method in ("preview_instrument", "preview_taker_fee", "preview_balance"):
             user_id = require_int(payload.get("userId"), "userId")
             account_id = require_string(
                 payload.get("accountId"), "accountId", max_length=32
             )
             leg = require_leg(payload.get("leg"), "leg")
             require_matching_network(payload, leg)
-            account = await self._ready_account(
-                user_id, method, await self.store.recoverable_account(user_id=user_id, account_id=account_id),
-                verify=False,
-            )
-            if str(account["exchange"]) != leg.exchange:
-                raise PermissionError("exchange account does not match the preview leg")
-            if leg.market not in (account["verification"] or {}).get("markets", ()):
-                raise GuardPublicError("trading_permission_missing", exchange=leg.exchange, account_id=account_id)
+            account = await self.store.recoverable_account(user_id=user_id, account_id=account_id)
+            try:
+                account = await self._ready_account(user_id, method, account, verify=False)
+                if str(account["exchange"]) != leg.exchange:
+                    raise PermissionError("exchange account does not match the preview leg")
+                refusal = market_refusal(account["verification"], leg.market)
+                if method == "preview_balance":
+                    # A rejected key can leave the account active with its old markets.
+                    # An incomplete check alone says nothing about balance access.
+                    issue = account.get("verificationIssue")
+                    if issue and issue != "account_check_required" and issue not in _TEMPORARY_VERIFICATION_ISSUES:
+                        refusal = issue
+                    if refusal is not None:
+                        raise GuardPublicError(refusal, exchange=leg.exchange, account_id=account_id)
+            except GuardPublicError as exc:
+                if method == "preview_balance" and exc.code not in _TEMPORARY_VERIFICATION_ISSUES:
+                    self.positions.refuse_funds(account_id, leg)
+                raise
+            if refusal is not None:
+                # A stored refusal is a past answer: the user may have opened the
+                # market at the exchange since. The standard check settles it.
+                try:
+                    checked = await self._check_for_forms(account_id)
+                except GuardPublicError as exc:
+                    # Without a new answer the known one stands, and the form
+                    # waits as after any refusal instead of asking at once.
+                    if exc.code not in _TEMPORARY_VERIFICATION_ISSUES:
+                        raise
+                else:
+                    refusal = market_refusal(checked["verification"], leg.market)
+                if refusal is not None:
+                    raise GuardPublicError(refusal, exchange=leg.exchange, account_id=account_id)
             if method == "preview_instrument" and (blocked := await self.store.entry_restrictions(account_id, leg)):
                 raise GuardPublicError(blocked[0]["reason"], exchange=leg.exchange)
             from executor.protocol import instrument_payload
 
             async def read() -> dict:
                 try:
+                    if method == "preview_balance":
+                        side = require_string(payload.get("side"), "side", max_length=4)
+                        age, available = await self.positions.available_funds(account_id, leg, side)
+                        return {"available": available, "ageSec": age}
                     async with self.adapters.lease(account_id) as adapter:
                         if method == "preview_taker_fee":
                             return {"takerFeePct": await self._taker_fee(adapter, leg)}
@@ -820,11 +866,11 @@ class ExecutionGuard:
             try:
                 return await read()
             except GuardPublicError as exc:
-                if exc.code != BINANCE_ALPHA_SESSION_EXPIRED:
+                if exc.code != BINANCE_ALPHA_SESSION_EXPIRED or method == "preview_balance":
                     raise
             # Preview trusts stored evidence, and this refusal is not stored yet:
             # the standard check records the expiry or lifts a stale refusal.
-            await self._check_account(account_id, reconcile=False)
+            await self._check_for_forms(account_id)
             return await read()
         if method == "place_portion":
             return await self._place_portion(parse_scope(payload.get("scope")), portion_orders(payload.get("orders")))
@@ -993,25 +1039,24 @@ class ExecutionGuard:
         An adapter without a configuration reader reports unknown. Historical
         order parameters are intentions, not observations of the exchange.
         """
-        margin = dict(buy=None, sell=None)
-        errors = []
-        for role, account_id, leg in (("buy", scope.buy_account_id, scope.buy_leg),
-                                      ("sell", scope.sell_account_id, scope.sell_leg)):
+        async def read(account_id, leg):
             if leg.market != MARKET_PERP:
-                continue
+                return None, None
             try:
                 async with self.adapters.lease(account_id) as adapter:
                     reader = getattr(adapter, "read_margin", None)
-                    if reader is not None:
-                        value = await reader(leg)
-                        if value is not None:
-                            if not isinstance(value, (LegMargin, PositionLeverage)):
-                                raise ValueError("invalid venue margin observation")
-                            margin[role] = value.as_payload()
+                    value = await reader(leg) if reader is not None else None
+                if value is not None and not isinstance(value, (LegMargin, PositionLeverage)):
+                    raise ValueError("invalid venue margin observation")
+                return value and value.as_payload(), None
             except Exception as exc:
                 log.warning("margin read failed exchange=%s error=%s", leg.exchange, type(exc).__name__)
-                errors.append(dict(exchange=leg.exchange, code="venue_setup_failed"))
-        return dict(margin=margin, checkedAt=int(time.time() * 1000), errors=errors)
+                return None, dict(exchange=leg.exchange, code="venue_setup_failed")
+
+        (buy, buy_error), (sell, sell_error) = await _read_together(
+            read(scope.buy_account_id, scope.buy_leg), read(scope.sell_account_id, scope.sell_leg))
+        return dict(margin=dict(buy=buy, sell=sell), checkedAt=int(time.time() * 1000),
+                    errors=[error for error in (buy_error, sell_error) if error is not None])
 
     @staticmethod
     def leverage_request(payload: Mapping[str, object]) -> tuple[ExecutionScope, dict[str, int]]:
@@ -1121,8 +1166,14 @@ class ExecutionGuard:
         raise GuardPublicError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, exchange=leg.exchange)
 
     async def _apply_setup(self, scope: ExecutionScope, grant: Mapping[str, object]) -> None:
-        """Validate both legs on their leased adapters before changing either account."""
-        prepared = []
+        """Put both legs on their confirmed setup and open their private streams.
+
+        Both legs are validated on their leased adapters before either account
+        changes. Position mode belongs to the account, so its legs follow one
+        another; separate accounts do not wait for each other. A refused leg
+        lets the other account finish the setup it has begun.
+        """
+        legs = []
 
         async def authorize():
             await self.store.order_authorization(scope, allow_pending=True)
@@ -1131,43 +1182,56 @@ class ExecutionGuard:
             current = await self._grant_for_scope(scope, allow_pending=True)
             if {current["buy_account_state"], current["sell_account_state"]} != {"active"}:
                 raise GuardPublicError("account_check_required")
-            for account_id, _, adapter, _ in prepared:
+            for account_id, _, adapter, _ in legs:
                 if reason := self._dispatch_unavailable(account_id, adapter):
                     raise PermissionError(reason)
 
-        async with AsyncExitStack() as held:
-            try:
-                for role, account_id, leg in (("buy", scope.buy_account_id, scope.buy_leg),
-                                              ("sell", scope.sell_account_id, scope.sell_leg)):
-                    margin = _leg_margin(grant, role)
-                    if margin is None or leg.market != MARKET_PERP:
-                        continue
-                    adapter = await held.enter_async_context(self.adapters.lease(account_id))
-                    prepared.append((account_id, leg, adapter, margin))
-                if not prepared:
-                    return
-                await authorize()
-                for _, leg, adapter, margin in prepared:
+        async def validate(_account_id, leg, adapter, margin):
+            if margin is not None:
+                with _venue_unavailable(leg.exchange):
                     await self._instrument_for_margin(adapter, leg, margin.mode, setup=True)
-            except (CredentialVerificationUnavailable, TransportError) as exc:
-                raise _venue_unavailable_error(exc, leg.exchange) from exc
 
-            for account_id, leg, adapter, margin in prepared:
-                await authorize()
+        async def configure(account_id, leg, adapter, margin):
+            await authorize()
+            try:
+                with _venue_unavailable(leg.exchange), dispatch_scope(authorize=authorize):
+                    error = await adapter.prepare_leg(leg, margin.mode, margin.leverage)
+            except (PermissionError, GuardPublicError):
+                raise
+            except Exception as exc:
+                error = repr(exc)
+            if error:
+                log.warning("venue setup rejected account_id=%s leg=%s: %s", account_id, leg.id, error)
+                raise GuardPublicError(next(
+                    (code for code in (SETUP_ERROR_POSITION_MODE_MISMATCH, SETUP_ERROR_MARGIN_MODE_UNAVAILABLE)
+                     if str(error).startswith(f"{code}:")), "venue_setup_failed"), exchange=leg.exchange)
+
+        async def prepare(account_legs):
+            for account_id, leg, adapter, margin in account_legs:
+                if margin is not None:
+                    await configure(account_id, leg, adapter, margin)
+                # Only now: a stream that meets the account before its one-way
+                # mode is set would keep the refusal.
+                self.positions.expect(adapter, account_id, leg)
+
+        async with AsyncExitStack() as held:
+            for role, account_id, leg in (("buy", scope.buy_account_id, scope.buy_leg),
+                                          ("sell", scope.sell_account_id, scope.sell_leg)):
                 try:
-                    with dispatch_scope(authorize=authorize):
-                        error = await adapter.prepare_leg(leg, margin.mode, margin.leverage)
-                except (CredentialVerificationUnavailable, TransportError) as exc:
-                    raise _venue_unavailable_error(exc, leg.exchange) from exc
-                except (PermissionError, GuardPublicError):
-                    raise
-                except Exception as exc:
-                    error = repr(exc)
-                if error:
-                    log.warning("venue setup rejected account_id=%s leg=%s: %s", account_id, leg.id, error)
-                    raise GuardPublicError(next(
-                        (code for code in (SETUP_ERROR_POSITION_MODE_MISMATCH, SETUP_ERROR_MARGIN_MODE_UNAVAILABLE)
-                         if str(error).startswith(f"{code}:")), "venue_setup_failed"), exchange=leg.exchange)
+                    adapter = await held.enter_async_context(self.adapters.lease(account_id))
+                except (CredentialVerificationError, CredentialVerificationUnavailable, TransportError) as exc:
+                    raise _account_read_error(exc, leg) from exc
+                legs.append((account_id, leg, adapter,
+                             _leg_margin(grant, role) if leg.market == MARKET_PERP else None))
+            await _read_together(*(validate(*item) for item in legs))
+            # Also after a cancellation, every started setup ends before its lease.
+            outcomes = await asyncio.gather(*(
+                prepare([item for item in legs if item[0] == account_id])
+                for account_id in dict.fromkeys(item[0] for item in legs)
+            ), return_exceptions=True)
+            for outcome in outcomes:
+                if outcome is not None:
+                    raise outcome
 
     def _recheck_in_background(self, account_id: str) -> None:
         """Run the normal verification after a receipt or session refusal.
@@ -1199,6 +1263,28 @@ class ExecutionGuard:
                 del self._account_rechecks[account_id]
 
         self.router.background(heal(), name=f"account-recheck:{account_id}")
+
+    async def _load_form_check(self, account_id: str) -> dict | GuardPublicError:
+        self._form_checks.prune_expired()
+        try:
+            return await self._check_account(account_id, reconcile=False)
+        except GuardPublicError as exc:
+            return exc
+
+    async def _check_for_forms(self, account_id: str) -> dict:
+        """The automatic check behind every open trade form of an account.
+
+        The forms share one check. A failed one answers all of them for as long
+        as a successful proof would be reused, so open tabs never press a
+        failing venue. Orders, deal starts and explicit rechecks do not wait
+        for this pause.
+        """
+        checked = await self._form_checks.get(account_id)
+        if isinstance(checked, GuardPublicError):
+            raise GuardPublicError(checked.code, exchange=checked.exchange, account_id=account_id,
+                                   retry_after_seconds=checked.retry_after_seconds)
+        self._form_checks.invalidate(account_id)  # The pool decides how long a proof stays good.
+        return checked
 
     async def _check_account(
         self, account_id: str, *, fresh: bool = False, reconcile: bool = True,
@@ -1304,6 +1390,8 @@ class ExecutionGuard:
         opening_markets: set[str] | None,
     ) -> dict:
         """Verify one account with the caller holding its user's route lock."""
+        if rebuild:
+            self._form_checks.invalidate(account_id)  # The user asks for a newer answer.
         expected = await self.store.active_credentials(account_id)
         if not retry_expired and expected.get("verification_error") == BINANCE_ALPHA_SESSION_EXPIRED:
             raise GuardPublicError(BINANCE_ALPHA_SESSION_EXPIRED, exchange="binalpha", account_id=account_id)
@@ -1379,8 +1467,10 @@ class ExecutionGuard:
             raise GuardPublicError("remote_account_changed", exchange=str(expected["exchange"]), account_id=account_id) from exc
         if account["state"] == "disconnected":
             await self.adapters.drop(account_id)
-        elif opening_markets and not opening_markets.issubset(account["verification"].get("markets", ())):
-            raise GuardPublicError("trading_permission_missing", exchange=str(expected["exchange"]), account_id=account_id)
+            return account
+        for market in sorted(opening_markets or ()):
+            if (code := market_refusal(account["verification"], market)) is not None:
+                raise GuardPublicError(code, exchange=str(expected["exchange"]), account_id=account_id)
         return account
 
     async def _taker_fee(self, adapter, leg: LegKey) -> float:
@@ -2082,12 +2172,13 @@ class ExecutionGuard:
             covered_instruments = None
             if account["exchange"] == "lighter" and account["state"] != "pending":
                 covered_instruments = await adapter.rotation_coverage()
-            verified, adapter = adapter, None  # the pool owns it from here, whatever happens
-            # The key is now verified through the route it will trade from:
-            # the activation records that in the same transaction.
-            activated = await self.adapters.publish(
-                {account_id: (version_id, route.id, verified, verification)},
-                lambda: self.store.activate_credentials(
+
+            async def activate():
+                # publish holds the account lock. New reads wait for the selected
+                # key even if the database commits and its reply is lost.
+                self.positions.forget_funds(account_id)
+                self._form_checks.invalidate(account_id)
+                return await self.store.activate_credentials(
                     user_id=user_id,
                     account_id=account_id,
                     credential_version_id=version_id,
@@ -2096,7 +2187,11 @@ class ExecutionGuard:
                     covered_instruments=covered_instruments,
                     egress_id=route.id,
                     rename=rename,
-                ),
+                )
+
+            verified, adapter = adapter, None  # the pool owns it from here, whatever happens
+            return await self.adapters.publish(
+                {account_id: (version_id, route.id, verified, verification)}, activate,
             )
         except BaseException as exc:
             unavailable = None
@@ -2127,7 +2222,6 @@ class ExecutionGuard:
         finally:
             if adapter is not None:
                 await self.adapters.discard(adapter)
-        return activated
 
     async def refresh_owner_quotes(self, user_id: int, *, connection) -> None:
         # A snapshot must not race a subscription whose grant is still being saved.

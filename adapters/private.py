@@ -43,6 +43,7 @@ from executor.capacity import add_qty, exact
 from executor.common.websocket import PrivateWebSocketConnect
 from executor.execution import (
     OPEN_INTEREST_LIMIT,
+    ZERO_FILL_CAUSES,
     ExecutionFee,
     ExecutionResult,
     ExecutionStatus,
@@ -145,8 +146,8 @@ class _Order:
             current = replace(current, unknown=False)
         if (not previous.unknown and not current.unknown and not previous.filled and not current.filled
                 and same_client):
-            # An ordinary zero supplies no reason. Keep the specific refusal
-            # and the exchange ID even if they came from different sources.
+            # Keep the specific refusal or no-match cause when the other
+            # source only confirms cancellation of this same order.
             if (previous.reject_class is not None and current.reject_class is not None
                     and (previous.reject_class, previous.reject_reason) != (current.reject_class, current.reject_reason)):
                 self.needs_read = True
@@ -154,6 +155,9 @@ class _Order:
                                reject_class=None, reject_reason="conflicting private order evidence")
             if previous.reject_class is not None and current.reject_class is None:
                 current = previous
+            elif (current.reject_class is None and previous.reject_reason is not None
+                    and (current.reject_reason is None or previous.reject_reason in ZERO_FILL_CAUSES)):
+                current = replace(current, reject_reason=previous.reject_reason)
             return replace(current, exchange_order_id=self.exchange_id)
         return preserve_execution_evidence(previous, current)
 
@@ -850,12 +854,14 @@ class PrivateFeed:
             # Shared stamps date it like REST. On a frame clock the position
             # keeps only frame time (PositionReader.rest): a frame with its
             # own time that got past the checks above is no older and comes
-            # later in event order.
+            # later in event order. A row of another margin mode is not known
+            # to be the whole position.
             if clock == SHARED_CLOCK:
                 if stamp > position.as_of:
                     self._confirm(position, value, stamp)
                     return
-            elif clock == FRAME_CLOCK and value.source_time_ms is not None:
+            elif (clock == FRAME_CLOCK and value.source_time_ms is not None
+                  and value.order_margin_mode == position.value.order_margin_mode):
                 self._confirm(position, value, value.source_time_ms)
                 return
         # Revalidate a repeated, undated frame against the REST quantity that
@@ -1440,11 +1446,12 @@ def track_private_orders(adapter):
                                  client_order_id=client_order_id, **kwargs)
             # The same event can supply both a missing price and the time
             # that dates the position. Give them a single bounded window.
+            undated = result.filled and result.filled_at_ms is None
             pending = result.unknown and result.exchange_order_id is not None
-            if (not result.submission_error and (result.needs_fill_time or pending)
+            if (not result.submission_error and (undated or pending)
                     and feed.protocol.position_clock(leg) == FRAME_CLOCK):
                 settings = feed.protocol.settings
-                await feed.wait_order(order, fill_time=result.needs_fill_time,
+                await feed.wait_order(order, fill_time=True,
                                       timeout=min(settings.private_fill_time_sec, settings.private_order_timeout_sec))
             return feed.merge_order_response(order, result)
 

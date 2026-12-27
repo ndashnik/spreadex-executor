@@ -289,6 +289,9 @@ class GrvtAdapter:
         except (AttributeError, TypeError, KeyError, ValueError) as exc:
             raise TransportError("invalid GRVT position") from exc
 
+    async def available_funds(self, leg):
+        return (await self.rest.read("account_summary"))["result"]["available_balance"]
+
     async def _instrument(self, leg, *, opening=False):
         try:
             row = await self._catalogs.row(leg)
@@ -524,7 +527,8 @@ class GrvtAdapter:
             return preserve_execution_evidence(pending, ExecutionResult(
                 filled, price or None, requested_qty=pending.requested_qty, client_order_id=pending.client_order_id,
                 exchange_order_id=oid, unknown=not terminal,
-                reject_class=reject, reject_reason=reason if reject else None))
+                reject_class=reject, reject_reason=reason if reject else (
+                    "ioc_no_match" if terminal and not filled and reason == "IOC_CANCEL" else None)))
         except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
             return pending
 

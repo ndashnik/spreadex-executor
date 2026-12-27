@@ -46,6 +46,8 @@ if TYPE_CHECKING:
 ORDER_INTERVAL_PENDING = "order_interval_pending"
 ENTRY_GRID_CHANGED = "entry_grid_changed"
 OPEN_INTEREST_LIMIT = "open_interest_limit"
+# A generic cancellation describes the outcome, these codes also explain it.
+ZERO_FILL_CAUSES = frozenset({"market_price_limit", "ioc_no_match"})
 SYMBOL_NOT_WHITELISTED = "symbol_not_whitelisted"
 # An order's repeated entries reached their turnover limit; only a new order opens more.
 ENTRY_TURNOVER_LIMIT = "entry_turnover_limit"
@@ -112,6 +114,9 @@ class RejectClass(str, enum.Enum):
     PRICE_LIMIT = "price_limit"              # price band / tick violation
     # Proven lower-bound failure only: min qty / min notional / local lot step.
     SIZE_LIMIT = "size_limit"
+    # A market sale can fall below the quote minimum after the last book
+    # update. The same quantity may be executable at the next bid.
+    MARKET_MIN_NOTIONAL = "market_min_notional"
     # Deterministic size/grid failure whose direction is not "below minimum".
     # It ends the instruction but deliberately keeps the neutral venue message.
     SIZE_INVALID = "size_invalid"
@@ -700,6 +705,9 @@ class InstrumentMeta:
     # Some venues accept an exact remaining position outside the ordinary lot grid.
     # The signing precision is never a grid for partial orders.
     full_close_qty_step: float | None = None
+    # For a base-sized MARKET sale whose quote amount is valued by the venue.
+    # This planning margin is never part of the actual inventory dust limit.
+    market_sell_min_buffer_pct: float = 0.0
 
     @property
     def position_step(self) -> float:
@@ -754,6 +762,8 @@ class InstrumentMeta:
             raise ValueError("instrument min_qty must not be negative")
         if self.min_notional < 0.0:
             raise ValueError("instrument min_notional must not be negative")
+        if isinstance(self.market_sell_min_buffer_pct, bool) or not 0 <= self.market_sell_min_buffer_pct < 100:
+            raise ValueError("invalid market sell minimum buffer")
         if self.max_qty is not None and (
             not math.isfinite(self.max_qty) or self.max_qty <= 0.0
         ):
@@ -803,6 +813,12 @@ class TradeAdapter(Protocol):
 
     async def position_snapshot(self, leg: LegKey) -> PositionSnapshot:
         """Read current position/balance without placing or changing orders."""
+        ...
+
+    async def available_funds(self, leg: LegKey) -> object:
+        """The venue's number for money free for a new order on this leg, in
+        its quote asset. It is shown to the user and decides nothing; the
+        shared reader checks that it is a number."""
         ...
 
     async def prepare_leg(self, leg: LegKey, margin_mode: str | None,

@@ -51,8 +51,10 @@ from executor.adapters.quant import (
     parse_fees,
     parse_leverage,
     parse_nonnegative_quantity,
+    zero_fill_reason,
     positive_filter_value,
     prepare_order,
+    spot_funds,
     to_wire,
 )
 from executor.adapters.rest import GateRest, NotSentError, SendFn, TransportError
@@ -73,7 +75,7 @@ from executor.execution import (
 )
 from executor.instructions import LegMargin
 from executor.instruments import INSTRUMENT_TTL_SEC, InstrumentCatalogs
-from executor.models import MARKET_PERP, LegKey
+from executor.models import MARKET_PERP, MARKET_SPOT, LegKey
 from executor.position_diagnostics import position_mode_error
 from executor.settings import Settings
 
@@ -85,6 +87,9 @@ log = logging.getLogger("executor.adapters.gate")
 _HISTORY_MAX_PAGES = 12  # Bounded pagination of completed-order history, never retries.
 _HISTORY_PAGE_SIZE = 100  # Gate's supported page size for both order histories.
 _FUT = "/api/v4/futures/usdt"
+# Gate values a base-sized MARKET sale independently of our slippage
+# estimate. Leave 0.5% above its quote minimum when sizing the portion.
+_SPOT_SELL_MIN_BUFFER_PCT = 0.5
 
 _CODES: dict[str, RejectClass] = {
     **dict.fromkeys(("INVALID_KEY", "INVALID_SIGNATURE", "SIGNATURE_MISMATCH", "IP_FORBIDDEN",
@@ -170,16 +175,19 @@ class GateAdapter:
 
     async def _perp_position(self, leg: LegKey) -> dict | None:
         endpoint = f"{_FUT}/positions/{leg.raw_symbol}"
-        status, row = await self._rest.signed("GET", endpoint)
-        if status == 400 and isinstance(row, dict) and row.get("label") == "POSITION_NOT_FOUND":
+        status, body = await self._rest.signed("GET", endpoint)
+        if status == 400 and isinstance(body, dict) and body.get("label") == "POSITION_NOT_FOUND":
             return None
-        if status != 200 or not isinstance(row, dict):
-            raise TransportError(f"gate position query failed: HTTP {status}",
-                                 reject_class=_refusal_class(row), diagnostic_code=submission_http_error(status, row))
-        if row.get("mode") in {"dual_long", "dual_short"}:
+        # Hedge mode answers with one row per side, one-way mode with a single row.
+        rows = body if isinstance(body, list) else [body]
+        if status == 200 and any(isinstance(row, dict) and row.get("mode") in {"dual_long", "dual_short"}
+                                 for row in rows):
             raise position_mode_error("gate hedge-mode position requires one-way mode",
-                                      endpoint=endpoint, rows=[row], http_status=status)
-        return row
+                                      endpoint=endpoint, rows=rows, http_status=status)
+        if status != 200 or not isinstance(body, dict):
+            raise TransportError(f"gate position query failed: HTTP {status}",
+                                 reject_class=_refusal_class(body), diagnostic_code=submission_http_error(status, body))
+        return body
 
     async def position_snapshot(self, leg: LegKey) -> PositionSnapshot:
         if leg.market == MARKET_PERP:
@@ -215,6 +223,14 @@ class GateAdapter:
         total = add_qty(available, float(row.get("locked") or 0.0))
         return PositionSnapshot(total, None, available)
 
+    async def available_funds(self, leg: LegKey):
+        if leg.market != MARKET_PERP:
+            return await spot_funds(self, leg)
+        status, account = await self._rest.signed("GET", f"{_FUT}/accounts")
+        if status != 200:
+            raise TransportError(f"gate futures balance failed: HTTP {status}", reject_class=_refusal_class(account))
+        return account["available"]
+
     # ---- metadata ----
 
     async def instrument(self, leg: LegKey) -> InstrumentMeta:
@@ -249,6 +265,7 @@ class GateAdapter:
             qty_step=10.0 ** -int(row["amount_precision"]),
             min_qty=float(row.get("min_base_amount") or 0.0),
             min_notional=float(row.get("min_quote_amount") or 0.0),
+            market_sell_min_buffer_pct=_SPOT_SELL_MIN_BUFFER_PCT,
             buy_price_floor_frac=None,
             buy_price_cap_frac=None,
             max_qty=positive_filter_value(row, "market_order_max_stock"),
@@ -472,6 +489,12 @@ class GateAdapter:
                                   msg, re.IGNORECASE)):
                 return ExecutionResult.rejected(RejectClass.PERMISSION, SYMBOL_NOT_WHITELISTED, client_order_id)
             reject_class = classify(label, msg)
+            if leg.market == MARKET_SPOT and side == "sell" and reject_class is RejectClass.SIZE_LIMIT:
+                # Gate quotes the failed minimum in the currency pair's own
+                # quote asset. A base-lot refusal is a permanent size error.
+                quote = leg.raw_symbol.rpartition("_")[2]
+                if re.search(rf"\bminimum is\s+[\d.]+\s+{re.escape(quote)}\b", str(msg), re.IGNORECASE):
+                    reject_class = RejectClass.MARKET_MIN_NOTIONAL
             return ExecutionResult.rejected(
                 reject_class,
                 f"{label} {msg}".strip(),
@@ -525,7 +548,7 @@ class GateAdapter:
             client_order_id=cid,
             exchange_order_id=order_id,
             unknown=not terminal,
-            reject_reason=None if terminal else "spot order is not terminal",
+            reject_reason=zero_fill_reason(row.get("status"), filled) if terminal else "spot order is not terminal",
             # A spot market BUY submits a quote budget, whereas `requested`
             # stays the engine's logical base target.  A cheaper fill can
             # therefore legitimately acquire more base than requested.
@@ -560,7 +583,7 @@ class GateAdapter:
             filled, avg if filled > 0 else None, requested_qty=requested,
             client_order_id=cid, exchange_order_id=order_id,
             unknown=not terminal,
-            reject_reason=None if terminal else "futures order is not terminal",
+            reject_reason=zero_fill_reason(row.get("finish_as"), filled) if terminal else "futures order is not terminal",
         )
 
     async def execution_fees(self, leg, result, **_fingerprint):

@@ -55,7 +55,10 @@ EOF
     # always let the owner finish pairing if systemd is unavailable.
     if install -m 0644 "$scratch/$unit.service" "$scratch/$unit.timer" "$unit_dir/" &&
         systemctl daemon-reload && systemctl enable --now "$unit.timer"; then
-        touch .executor-update/timer
+        # The read-only timer marker also identifies the host CLI, independent of the image.
+        printf '%s\n' "$signed_installer_version" > "$scratch/timer"
+        chmod 0644 "$scratch/timer"
+        mv -T -- "$scratch/timer" .executor-update/timer
     else
         rm -f -- .executor-update/timer
         printf '\nAuto-update unavailable. Check systemd and repeat Install for this release. Manual updates still work.\n' >&2
@@ -713,14 +716,19 @@ if [[ $action == install ]]; then
     [[ -n $public_key ]] || fail 'Executor did not return a public key.'
     if [[ $PWD == "$directory" ]]; then
         # Only the signed Install command for this exact image may refresh the host CLI.
-        if [[ $1 == bootstrap && $installed_image == "$2" ]] && ! cmp -s "$script" manage.sh; then
-            install -m 0700 "$script" "$scratch/manage.sh"
-            mv -T -- "$scratch/manage.sh" manage.sh
-            printf 'Updated the local spreadex command.\n'
+        if [[ $1 == bootstrap && $image == "$2" ]]; then
+            if ! cmp -s "$script" manage.sh; then
+                install -m 0700 "$script" "$scratch/manage.sh"
+                mv -T -- "$scratch/manage.sh" manage.sh
+                printf 'Updated the local spreadex command.\n'
+            fi
+            install_timer
+        elif [[ $1 == bootstrap ]]; then
+            printf '\nThis installer does not match the installed image. The spreadex command and timer were not updated.\n' >&2
+            printf 'Run Install from the release matching your installed image with the same Owner ID.\n' >&2
         fi
         chmod u+x manage.sh
         [[ $shortcut -ef manage.sh ]] || ln -sT -- "$PWD/manage.sh" "$shortcut"
-        if [[ $1 == bootstrap && $image == "$2" ]]; then install_timer; fi
         add_account='sudo spreadex add-account'
     else
         printf -v add_account 'cd %q && sudo bash manage.sh add-account' "$PWD"

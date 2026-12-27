@@ -1,34 +1,51 @@
-"""Shared, rate-bounded reads of account positions.
+"""Shared, rate-bounded reads of account positions and free funds.
 
 Deals and ADL alerts share account-owned private feeds; a feed's position is
 confirmed by its own rule (see `executor.adapters.private`). Venues without a
 feed are read through REST with a short shared cache. Every REST read, a
 feed's confirmation included, passes the same per-venue rate admission and
 cannot roll back the last known native exchange time of that account position.
+
+Free funds are only shown to the user. They use their own REST read and the
+smallest share of the venue budget, never a private feed: nothing that trades
+waits for them, reads them or can fail with them.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 
 from executor.adapters.private import FRAME_CLOCK, private_feed, retired, watched_legs
-from executor.adapters.rest import TransportError
+from executor.adapters.rest import NotSentError, TransportError
+from executor.adapters.verification import CredentialVerificationError, CredentialVerificationUnavailable
 from executor.budget import VenueBudget
+from executor.cache import AsyncTTLCache
 from executor.execution import PositionSnapshot, RejectClass
-from executor.models import LegKey
+from executor.models import MARKET_PERP, LegKey
 from executor.position_diagnostics import (
     StalePositionRead,
     position_confirmed,
     report_position_refusal,
 )
+from executor.store import _KeyedLocks
 
 POSITION_CACHE_SEC = 1.0
 # A reader waits this long for a feed position being confirmed, then reports
 # it unavailable. Recovery stays with the feed; callers read again later.
 FEED_SETTLE_SEC = 3.0
+# The panel asks for free funds again two seconds after each answer. One answer
+# waits this long for the venue, then shows the last number; the read goes on.
+FUNDS_CACHE_SEC = 2.0
+FUNDS_ANSWER_SEC = 0.8
+FUNDS_KEEP_SEC = 3600.0
+# A read waits for its turn only while a panel still asks: a pair the user has
+# left must not take the turns of those who are looking.
+FUNDS_WATCH_SEC = 5.0
 
 Lease = Callable[[str], object]
 
@@ -51,12 +68,126 @@ class PositionReader:
         self._clock = clock
         self._positions: dict[tuple[str, str], tuple[float, PositionSnapshot, int | None, int]] = {}
         self._inflight: dict[tuple, _PositionRead] = {}
+        self._funds = AsyncTTLCache[tuple[str, LegKey, bool], float | None](
+            self._read_funds, ttl_sec=FUNDS_CACHE_SEC, load_context=lambda: VenueBudget.context("view"),
+        )
+        self._funds_turns = _KeyedLocks()
+        # Active reads and the last time a panel asked for each. A refusal
+        # removes the key even if the first attempt has not reached quota yet.
+        self._funds_waiting: dict[tuple[str, LegKey, bool], float] = {}
+
+    async def close(self) -> None:
+        await self._funds.close()
+
+    def refuse_funds(self, account_id: str, leg: LegKey) -> None:
+        """A stored refusal supersedes both displayed and pending reads of this leg."""
+        for coin in (False, True):
+            key = account_id, leg, coin
+            self._funds_waiting.pop(key, None)
+            self._funds.put(key, None, existing_only=True)
+
+    def forget_funds(self, account_id: str) -> None:
+        """A replaced key can open another account: drop its shown and pending balances."""
+        for key in tuple(self._funds_waiting):
+            if key[0] == account_id:
+                del self._funds_waiting[key]
+        self._funds.invalidate_where(lambda key: key[0] == account_id)
+
+    async def _ask_funds(self, account_id: str, leg: LegKey, coin: bool) -> float:
+        async with self._lease(account_id) as adapter:
+            try:
+                if coin:
+                    value = (await adapter.position_snapshot(leg)).available_qty
+                else:
+                    value = await adapter.available_funds(leg)
+                value = float(value)
+                if not math.isfinite(value):
+                    raise ValueError("free funds are not a finite number")
+            except CredentialVerificationError as exc:
+                raise TransportError(f"{leg.exchange} refused the account", reject_class=RejectClass.PERMISSION) from exc
+            except (AttributeError, LookupError, TypeError, ValueError, OverflowError,
+                    CredentialVerificationUnavailable) as exc:
+                raise TransportError(f"{leg.exchange} returned no readable free funds") from exc
+        return max(0.0, value)
+
+    async def _read_funds(self, key: tuple[str, LegKey, bool]) -> float | None:
+        self._funds.prune_expired(keep_sec=FUNDS_KEEP_SEC)
+        self._funds_waiting[key] = self._clock()
+        # The shared read may finish after every caller timed out. Replace a
+        # revoked balance here, including refusals after waiting for quota.
+        try:
+            return await self._request_funds(key)
+        except (TransportError, CredentialVerificationError, TimeoutError) as exc:
+            if key not in self._funds_waiting:
+                # Already invalidated or refused. Let the cache reload or use
+                # the stored decision before touching either side of this leg.
+                return None
+            if isinstance(exc, CredentialVerificationError) or getattr(exc, "reject_class", None) is RejectClass.PERMISSION:
+                self.refuse_funds(key[0], key[1])
+            raise
+        finally:
+            self._funds_waiting.pop(key, None)
+
+    async def _request_funds(self, key: tuple[str, LegKey, bool]) -> float:
+        try:
+            return await self._ask_funds(*key)
+        except NotSentError as full:
+            if full.window is None or key not in self._funds_waiting:
+                raise
+            # Queue only after meeting a full window. Waiting holds no adapter.
+            async with self._funds_turns.hold(full.window):
+                while key in self._funds_waiting and self._clock() - self._funds_waiting[key] < FUNDS_WATCH_SEC:
+                    try:
+                        return await self._ask_funds(*key)
+                    except NotSentError as exc:
+                        if exc.window is None or key not in self._funds_waiting:
+                            raise
+                        await asyncio.sleep(exc.retry_after_sec)
+            raise
+
+    async def available_funds(self, account_id: str, leg: LegKey, side: str) -> tuple[float, float]:
+        """The age in seconds and amount this account can put into a new order on this leg.
+
+        That is the quote asset, or the coin itself when a spot leg sells it.
+        A venue that is slow or fails leaves the last number at its real age.
+        Raises when the account has none yet or the venue refuses the account.
+        """
+        key = account_id, leg, side == "sell" and leg.market != MARKET_PERP
+        if key in self._funds_waiting:
+            self._funds_waiting[key] = self._clock()
+        previous = self._funds.last(key)
+        refused = previous is not None and previous[1] is None
+        try:
+            async with asyncio.timeout(FUNDS_ANSWER_SEC):
+                await self._funds.get(key, max_age=0 if refused else None)
+        except (TransportError, TimeoutError) as exc:
+            if self._funds.last(key) is None or getattr(exc, "reject_class", None) is RejectClass.PERMISSION:
+                raise
+        last = self._funds.last(key)
+        if last is None:
+            raise TransportError(f"{leg.exchange} returned no readable free funds")
+        age, amount = last
+        if amount is None:
+            # A retry after a refusal can still be waiting for its turn. Keep
+            # the amount hidden and let the panel maintain its place in line.
+            if key in self._funds_waiting:
+                raise TransportError("balance refresh pending", reject_class=RejectClass.POSITION_PENDING)
+            raise TransportError(f"{leg.exchange} refused the account", reject_class=RejectClass.PERMISSION)
+        return age, amount
 
     def feed(self, adapter, account_id: str, leg: LegKey):
         """The account feed of this leg, created with this reader's REST read."""
         async def read(value: LegKey) -> PositionSnapshot:
             return await self._shared_rest(adapter, account_id, value)
         return private_feed(adapter, leg, read)
+
+    def expect(self, adapter, account_id: str, leg: LegKey) -> None:
+        """Open the leg's private stream ahead of its first subscriber, which
+        finds the position kept for a heartbeat. A stream that is just closing
+        is left to that subscriber."""
+        with suppress(TransportError):
+            if (feed := self.feed(adapter, account_id, leg)) is not None:
+                feed.watch(leg)()
 
     def native_position(self, adapter, account_id: str, leg: LegKey) -> PositionSnapshot | None:
         """Most recently accepted REST observation on this adapter, independent of stream readiness."""

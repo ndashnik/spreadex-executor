@@ -20,7 +20,7 @@ from executor.adapters.kucoin import MARGIN_MODES as KUCOIN_MARGIN_MODES
 from executor.adapters.kucoin import log_futures_short_fill
 from executor.adapters.okx import parse_position_contracts
 from executor.adapters.private import FRAME_CLOCK, REST_CLOCK, SHARED_CLOCK
-from executor.adapters.quant import parse_fees, parse_nonnegative_quantity
+from executor.adapters.quant import parse_fees, parse_nonnegative_quantity, zero_fill_reason
 from executor.adapters.rest import NotSentError, TransportError
 from executor.capacity import add_qty, exact, scale_qty
 from executor.common.contracts import GATE_DECIMAL_SIZE
@@ -486,7 +486,7 @@ class BinanceStream(Stream):
                 fees=fees, needs_fill_time=market == "perp",
                 allows_overfill=market == "spot" and order.side == "buy",
                 reject_class=RejectClass.OTHER if row["X"] == "REJECTED" else None,
-                reject_reason=str(row.get("r") or "rejected") if row["X"] == "REJECTED" else None)
+                reject_reason=str(row.get("r") or "rejected") if row["X"] == "REJECTED" else zero_fill_reason(row["X"], filled))
         elif kind == "outboundAccountPosition":
             for row in value["B"]:
                 self.balance(feed, row["a"], lambda row=row: add_qty(_number(row["f"]), _number(row["l"])), row["f"], stamp)
@@ -802,6 +802,7 @@ class KucoinStream(Stream):
                 first_terminal = terminal and order.terminal_qty is None
                 feed.update_order(order, filled=filled, price=price,
                     terminal=terminal,
+                    reject_reason=zero_fill_reason(row.get("type"), filled) if terminal else None,
                     allows_overfill=self.market == "spot" and order.side == "buy")
                 if first_terminal and self.market == "perp" and order.terminal_qty is not None:
                     log_futures_short_fill("ws", order.leg, row.get("clientOid") or order.client_id,
@@ -860,6 +861,13 @@ class KucoinStream(Stream):
 
 
 class BitgetStream(Stream):
+    unified = False  # the account type is known once connected
+
+    def position_clock(self, leg):
+        # A unified row's updatedTime is compared with its fills' execTime.
+        # Nothing confirms that REST or the frame stamp runs on that clock.
+        return FRAME_CLOCK if self.unified and leg.market == MARKET_PERP else SHARED_CLOCK
+
     async def url(self):
         from executor.adapters.bitget import _UnifiedApi
         self.api = await self.adapter._dialect()
@@ -921,6 +929,7 @@ class BitgetStream(Stream):
                         price = (_number(row.get("cumExecValue")) / filled) or None
                     status = row["orderStatus" if self.unified else "status"]
                     feed.update_order(order, filled=filled, price=price, terminal=status in {"filled", "cancelled"},
+                        reject_reason=zero_fill_reason(status, filled),
                         fees=fees, allows_overfill=market == MARKET_SPOT and order.side == "buy")
                     if not self.unified and filled > 0 and price is None and order.result.unknown:
                         raise ValueError("Bitget classic execution omitted its average price")
@@ -963,8 +972,12 @@ class BitgetStream(Stream):
                 side = row["posSide"] if self.unified else row["holdSide"]
                 if side not in ("long", "short"):
                     raise TransportError("Bitget private position side ambiguous")
+                updated = venue_ms(row.get("updatedTime"))
+                if updated < (feed.positions[key].as_of or 1):
+                    updated = None  # sent later with an earlier time: REST confirms it instead
                 self.position(feed, symbol, -qty if side == "short" else qty,
                               row["avgPrice"] if self.unified else row["openPriceAvg"], stamp,
+                              source_time_ms=updated,
                               order_margin_mode=row.get("marginMode"),
                               liquidation_price=row.get("liqPrice" if self.unified else "liquidationPrice"))
         if snapshot:

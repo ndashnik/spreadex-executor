@@ -80,14 +80,17 @@ def protocol_mismatch(*, executor_version: int, server_version: int) -> GuardPro
     return GuardProtocolError("invalid protocol version mismatch")
 
 
-async def executor_session(socket, *, owner_id, key, peer_key, timeout, frame_ttl, clock=time.time, confirm=True):
+async def executor_session(socket, *, owner_id, key, peer_key, timeout, frame_ttl, clock=time.time, confirm=True,
+                           on_update_notice=None):
     nonce = uuid4().hex
     hello = dict(version=PROTOCOL_VERSION, owner=owner_id, nonce=nonce, maxAge=frame_ttl, clientTime=clock())
     await socket.send(signed_frame(hello, key))
     challenge = await receive(socket, peer_key, timeout=timeout)
-    if (set(challenge) == {"owner", "nonce", "requiredVersion"}
+    if (set(challenge) in ({"owner", "nonce", "requiredVersion"}, {"owner", "nonce", "requiredVersion", "notice"})
             and challenge["owner"] == owner_id and challenge["nonce"] == nonce
             and type(challenge["requiredVersion"]) is int):
+        if on_update_notice and challenge["requiredVersion"] > PROTOCOL_VERSION:
+            on_update_notice(challenge.get("notice"))
         raise protocol_mismatch(executor_version=PROTOCOL_VERSION, server_version=challenge["requiredVersion"])
     if (set(challenge) != set(hello) | {"session", "serverTime"}
             or any(challenge[k] != value for k, value in hello.items() if k != "maxAge")
@@ -122,7 +125,8 @@ async def _until_enabled(enabled: asyncio.Event, stop: asyncio.Event) -> None:
 
 async def run_outbound(*, url, owner_id, key, peer_key, handler, timeout, frame_ttl,
                        on_disconnect, stop: asyncio.Event, enabled: asyncio.Event, retry_sec=1.0,
-                       ssl_context=None, on_connect=lambda channel: None, on_connection_error=lambda reason: None):
+                       ssl_context=None, on_connect=lambda channel: None, on_connection_error=lambda reason: None,
+                       on_update_notice=None):
     """Keep one server session while the owner enables the connection."""
     validate_endpoint(url)
     tasks = set()
@@ -140,12 +144,13 @@ async def run_outbound(*, url, owner_id, key, peer_key, handler, timeout, frame_
                 # that peer sending orders into a dead link, so close at once.
                 async with PrivateWebSocketConnect(
                     url, **({"ssl": ssl_context} if ssl_context is not None else {}),
+                    additional_headers={"X-Spreadex-Update-Notice": "1"} if on_update_notice else None,
                     max_size=MAX_FRAME_BYTES, max_queue=16, compression=None,
                     ping_interval=frame_ttl / 2, ping_timeout=frame_ttl,
                     close_timeout=0, open_timeout=timeout,
                 ) as socket:
                     session, agreed_ttl = await executor_session(socket, owner_id=owner_id, key=key,
-                        peer_key=peer_key, timeout=timeout, frame_ttl=frame_ttl)
+                        peer_key=peer_key, timeout=timeout, frame_ttl=frame_ttl, on_update_notice=on_update_notice)
                     if not enabled.is_set():
                         continue  # Disabled during the handshake: no command is accepted.
                     connected = True

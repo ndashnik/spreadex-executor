@@ -42,11 +42,13 @@ from executor.adapters.quant import (
     parse_fees,
     parse_leverage,
     parse_nonnegative_quantity,
+    zero_fill_reason,
     positive_filter_value,
     prepare_order,
+    spot_funds,
 )
 from executor.adapters.rest import KucoinRest, NotSentError, SendFn, TransportError
-from executor.adapters.verification import verify_kucoin
+from executor.adapters.verification import balance_read_error, verify_kucoin
 from executor.budget import VenueBudget
 from executor.cache import AsyncTTLCache
 from executor.capacity import exact, scale_qty
@@ -182,10 +184,20 @@ class KucoinAdapter:
         )
         rows = body.get("data") if _ok(status, body) else None
         if not isinstance(rows, list):
-            raise TransportError(f"kucoin spot balance failed: HTTP {status}")
+            raise balance_read_error("kucoin spot balance", status,
+                                     denied=classify(*_code_msg(status, body)) is RejectClass.PERMISSION)
         total = sum(float(row.get("balance") or 0.0) for row in rows)
         available = sum(float(row.get("available") or 0.0) for row in rows)
         return PositionSnapshot(total, None, available)
+
+    async def available_funds(self, leg: LegKey):
+        if leg.market != MARKET_PERP:
+            return await spot_funds(self, leg)
+        status, body = await self._fut.signed("GET", "/api/v1/account-overview", {"currency": leg.quote_asset})
+        if not _ok(status, body):
+            raise TransportError(f"kucoin futures balance failed: HTTP {status}",
+                                 reject_class=classify(*_code_msg(status, body)))
+        return body["data"]["availableBalance"]
 
     # ---- metadata ----
 
@@ -529,10 +541,6 @@ class KucoinAdapter:
         """The sync ack is terminal (status done); fill economics need the HF
         order detail (dealFunds + inline fee/feeCurrency)."""
         order_id = str(sync_data.get("orderId") or "") or None
-        filled = parse_nonnegative_quantity(sync_data.get("dealSize"))
-        if filled == 0.0 and str(sync_data.get("status") or "").lower() == "done":
-            return ExecutionResult(0.0, None, requested_qty=requested,
-                             client_order_id=cid, exchange_order_id=order_id)
         initial = self._spot_row_result(requested, cid, sync_data, order_id)
         if str(sync_data.get("status") or "").lower() == "done" and not initial.unknown and (not initial.filled or initial.avg_price is not None):
             return initial
@@ -593,8 +601,8 @@ class KucoinAdapter:
             )
         if filled <= 0:
             return ExecutionResult(0.0, None, requested_qty=requested,
-                             client_order_id=rcid,
-                             exchange_order_id=oid)
+                             client_order_id=rcid, exchange_order_id=oid,
+                             reject_reason="cancelled" if row.get("cancelExist") is True else zero_fill_reason(row.get("type")))
         funds = float(row.get("dealFunds") or 0.0)
         avg = (funds / filled) if funds > 0 else None
         fees = parse_fees([row], amount_field="fee", currency_field="feeCurrency")
@@ -669,7 +677,8 @@ class KucoinAdapter:
         filled = scale_qty(contracts, multiplier)
         if filled <= 0:
             return ExecutionResult(0.0, None, requested_qty=requested,
-                             client_order_id=rcid, exchange_order_id=oid)
+                             client_order_id=rcid, exchange_order_id=oid,
+                             reject_reason="cancelled" if row.get("cancelExist") is True else zero_fill_reason(row.get("type")))
         avg = float(row.get("avgDealPrice") or 0.0)
         if avg <= 0:
             value = parse_nonnegative_quantity(row.get("filledValue"))

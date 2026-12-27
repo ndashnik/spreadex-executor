@@ -533,6 +533,18 @@ class LighterAdapter:
         stamp = _integer(account.get("transaction_time"), "balance transaction time", minimum=1) // 1000
         return self._spot_balance(market, matches[0] if matches else None, source_time_ms=stamp)
 
+    async def available_funds(self, leg: LegKey):
+        account = await self._account()
+        margin = float(account["available_balance"])
+        if leg.market == MARKET_PERP:
+            return margin
+        cash = next((row for row in account["assets"] if row["symbol"].upper() == leg.quote_asset), None)
+        if cash is None:
+            return 0
+        spot = float(cash["balance"]) - float(cash["locked_balance"])
+        # A unified account pays for spot from its free collateral too.
+        return spot + margin if cash["margin_mode"] == "enabled" else spot
+
     @staticmethod
     def _spot_balance(market, row, *, source_time_ms=None):
         if row is None:
@@ -839,6 +851,7 @@ class LighterAdapter:
             return None
         filled, quote = order["filled_base_amount"], order["filled_quote_amount"]
         terminal = order.get("status") in _TERMINAL
+        reason = None
         if terminal and not filled:
             if error:
                 message = str(error.get("message", ""))[:200]
@@ -852,6 +865,8 @@ class LighterAdapter:
             }.get(order.get("status"))
             if refusal is not None:
                 return ExecutionResult.rejected(refusal, "Lighter " + order["status"], client_order_id)
+            reason = {"canceled": "cancelled", "canceled-expired": "expired",
+                      "canceled-not-enough-liquidity": "ioc_no_match"}.get(order["status"])
         filled_at = None
         if filled:
             # Missing timing cannot erase independently proven fills.
@@ -859,7 +874,7 @@ class LighterAdapter:
                 filled_at = _integer(order.get("transaction_time"), "execution timestamp", minimum=1000) // 1000
         result = ExecutionResult(float(filled), float(quote / filled) if filled else None,
             requested_qty=requested, client_order_id=client_order_id, exchange_order_id=order_id,
-            unknown=not terminal, filled_at_ms=filled_at)
+            unknown=not terminal, filled_at_ms=filled_at, reject_reason=reason)
         result = self._with_trade_fees(leg, evidence, result, filled_quote=quote)
         if leg.market == MARKET_PERP and terminal and filled and not result.fees and receipt["fills"] is not None:
             size_ratio, quote_ratio, zero_fee = receipt["fills"]

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from typing import Any
 from uuid import UUID
 
 from executor.adapters.credentials import API_KEY, SPECS, WEB_SESSION
 from executor.adapters.rest import BinanceAlphaRest, KrakenRest, TransportError
+from executor.budget import VenueBudget
 from executor.execution import RejectClass
 from executor.observability import timed
 
@@ -72,6 +73,34 @@ def _success(status: int, body: Any, *, code_field: str | None = None) -> bool:
     if not isinstance(body, dict):
         return False
     return str(body.get(code_field)) in {"0", "00000", "200000"}
+
+
+def _market_issue(granted: bool, readable: bool) -> str | None:
+    """Why this key cannot trade a market: its rights, or a refused account read."""
+    if not granted:
+        return "trading_permission_missing"
+    return None if readable else "credential_check_failed"
+
+
+def _market_access(issues: Mapping[str, str | None]) -> dict:
+    """The markets a key opened and the reason for each one it did not."""
+    return {
+        "markets": [market for market, issue in issues.items() if issue is None],
+        "marketIssues": {market: issue for market, issue in issues.items() if issue is not None},
+    }
+
+
+def balance_read_error(operation: str, status: int, *, denied: bool) -> TransportError:
+    """Shared endpoints also serve live positions. Only the panel should forget its balance."""
+    refusal = RejectClass.PERMISSION if denied and VenueBudget.current_work() == "view" else None
+    return TransportError(f"{operation} failed: HTTP {status}", reject_class=refusal)
+
+
+def market_refusal(verification: Mapping[str, Any], market: str) -> str | None:
+    """Why the last check did not prove trading on this market; None when it did."""
+    if market in verification.get("markets", ()):
+        return None
+    return verification.get("marketIssues", {}).get(market, "trading_permission_missing")
 
 
 def check_binance_alpha_session(status: int, body: Any) -> None:
@@ -192,22 +221,23 @@ async def verify_binance(spot_rest, futures_rest) -> dict:
     can_perp = permissions.get("enableFutures") is True
     if not (can_spot or can_perp):
         raise CredentialPolicyViolation("trading_permission_missing")
-    markets: list[str] = []
     status, spot = await spot_rest.signed("GET", "/api/v3/account")
-    if _success(status, spot) and isinstance(spot, dict) and can_spot:
-        markets.append("spot")
+    spot_readable = _success(status, spot) and isinstance(spot, dict)
     # Prove futures access without depending on the wallet-balance service.
     # Account trading status and the key's own permissions are separate proofs.
+    perp_readable = False
     if can_perp:
         status, fut = await futures_rest.signed("GET", "/fapi/v1/accountConfig")
-        if _success(status, fut) and isinstance(fut, dict) and fut.get("canTrade") is True:
-            markets.append("perp")
-    if not markets:
+        perp_readable = _success(status, fut) and isinstance(fut, dict) and fut.get("canTrade") is True
+    access = _market_access({
+        "spot": _market_issue(can_spot, spot_readable), "perp": _market_issue(can_perp, perp_readable),
+    })
+    if not access["markets"]:
         raise CredentialPolicyViolation("trading_permission_missing")
     remote = spot.get("uid") if isinstance(spot, dict) else None
     return {
         "remoteAccountId": str(remote) if remote is not None else None,
-        "markets": markets,
+        **access,
         "withdrawalDisabled": True,
     }
 
@@ -238,20 +268,21 @@ async def verify_aster(spot_rest, futures_rest, user_address: str, signer_addres
     can_perp = agent.get("canPerpTrade") is True
     if not (can_spot or can_perp):
         raise CredentialPolicyViolation("trading_permission_missing")
-    markets: list[str] = []
+    spot_readable = perp_readable = False
     if can_spot:
         status, spot = await spot_rest.signed("GET", "/api/v3/account")
-        if _success(status, spot) and isinstance(spot, dict) and spot.get("canTrade") is True:
-            markets.append("spot")
+        spot_readable = _success(status, spot) and isinstance(spot, dict) and spot.get("canTrade") is True
     if can_perp:
         status, fut = await futures_rest.signed("GET", "/fapi/v3/positionRisk")
-        if _success(status, fut) and isinstance(fut, list):
-            markets.append("perp")
-    if not markets:
+        perp_readable = _success(status, fut) and isinstance(fut, list)
+    access = _market_access({
+        "spot": _market_issue(can_spot, spot_readable), "perp": _market_issue(can_perp, perp_readable),
+    })
+    if not access["markets"]:
         raise CredentialVerificationError("credential_check_failed")
     return {
         "remoteAccountId": user_address.lower(),
-        "markets": markets,
+        **access,
         "withdrawalDisabled": True,
     }
 
@@ -311,17 +342,17 @@ async def verify_bitget_classic(rest) -> dict:
     # both market read paths. A populated list also has to grant trade access.
     if permissions and permissions.isdisjoint({"stow", "coow"}):
         raise CredentialPolicyViolation("trading_permission_missing")
-    markets: list[str] = []
-    if not permissions or "stow" in permissions:
+    can_spot, can_perp = (not permissions or right in permissions for right in ("stow", "coow"))
+    spot_readable = perp_readable = False
+    if can_spot:
         status, spot = await rest.signed("GET", "/api/v2/spot/account/assets")
-        if _success(status, spot, code_field="code"):
-            markets.append("spot")
+        spot_readable = _success(status, spot, code_field="code")
 
     # Futures account access is needed by prepare_leg. Reading it alone is
     # insufficient: execution must also snapshot the position before opening
     # and after a market order. Prove that exact scope without inventing a
     # symbol just for credential verification.
-    if not permissions or "coow" in permissions:
+    if can_perp:
         status, fut = await rest.signed(
             "GET",
             "/api/v2/mix/account/accounts",
@@ -333,15 +364,17 @@ async def verify_bitget_classic(rest) -> dict:
                 "/api/v2/mix/position/all-position",
                 {"productType": "USDT-FUTURES"},
             )
-            if _success(status, positions, code_field="code"):
-                markets.append("perp")
-    if not markets:
+            perp_readable = _success(status, positions, code_field="code")
+    access = _market_access({
+        "spot": _market_issue(can_spot, spot_readable), "perp": _market_issue(can_perp, perp_readable),
+    })
+    if not access["markets"]:
         raise CredentialPolicyViolation("account_read_permission_missing")
     if "wwow" in permissions:
-        raise CredentialPolicyViolation("withdrawal_permission_enabled", close_markets=tuple(markets))
+        raise CredentialPolicyViolation("withdrawal_permission_enabled", close_markets=tuple(access["markets"]))
     return {
         "remoteAccountId": str(data.get("userId")) if data.get("userId") else None,
-        "markets": markets,
+        **access,
         "credentialType": API_KEY,
         "withdrawalDisabled": None,
     }
@@ -359,7 +392,6 @@ async def verify_bybit(rest) -> dict:
     }
     if "withdraw" in wallet_permissions:
         raise CredentialPolicyViolation("withdrawal_permission_enabled")
-    markets: list[str] = []
     spot_permissions = {
         str(value).lower()
         for value in permissions.get("Spot", ())
@@ -369,15 +401,15 @@ async def verify_bybit(rest) -> dict:
         for key in ("ContractTrade", "Derivatives")
         for value in permissions.get(key, ())
     }
-    if "spottrade" in spot_permissions:
-        markets.append("spot")
-    if contract_permissions.intersection({"order", "derivativestrade"}):
-        markets.append("perp")
-    if not markets or bool(data.get("readOnly")):
+    access = _market_access({
+        "spot": _market_issue("spottrade" in spot_permissions, True),
+        "perp": _market_issue(not contract_permissions.isdisjoint({"order", "derivativestrade"}), True),
+    })
+    if not access["markets"] or bool(data.get("readOnly")):
         raise CredentialPolicyViolation("trading_permission_missing")
     return {
         "remoteAccountId": str(data.get("userID")) if data.get("userID") else None,
-        "markets": markets,
+        **access,
         "withdrawalDisabled": True,
     }
 
@@ -407,22 +439,29 @@ async def verify_gate(rest) -> dict:
     # was only visible through the same unreachable `account` group. A key that
     # can read a market but not trade it is rejected by the venue at order time
     # and classified like any other permission reject.
-    markets: list[str] = []
+    issues: dict[str, str | None] = {"spot": None, "perp": None}
     user_id: Any = None
     status, fee = await rest.signed("GET", "/api/v4/spot/fee")
     if _success(status, fee) and isinstance(fee, dict):
-        markets.append("spot")
         user_id = fee.get("user_id")
+    else:
+        issues["spot"] = _market_issue(not _gate_scope_forbidden(fee, "spot"), False)
     status, futures = await rest.signed("GET", "/api/v4/futures/usdt/accounts")
     if _success(status, futures) and isinstance(futures, dict):
-        markets.append("perp")
         if user_id is None:
             user_id = futures.get("user")
-    if not markets:
-        raise CredentialPolicyViolation("trading_permission_missing")
+    elif isinstance(futures, dict) and futures.get("label") == "USER_NOT_FOUND":
+        # Gate creates the futures account on its first funding. Until then a
+        # key with the futures right has nothing to trade from.
+        issues["perp"] = "futures_not_activated"
+    else:
+        issues["perp"] = _market_issue(not _gate_scope_forbidden(futures, "futures"), False)
+    access = _market_access(issues)
+    if not access["markets"]:
+        raise CredentialPolicyViolation(issues["perp"])
     return {
         "remoteAccountId": str(user_id) if user_id is not None else None,
-        "markets": markets,
+        **access,
         "withdrawalDisabled": True,
     }
 
@@ -445,23 +484,25 @@ async def verify_kucoin(spot_rest, futures_rest) -> dict:
     }
     if permissions.intersection({"withdrawal", "withdraw"}):
         raise CredentialPolicyViolation("withdrawal_permission_enabled")
-    markets: list[str] = []
-    if "spot" in permissions:
+    can_spot, can_perp = "spot" in permissions, "futures" in permissions
+    spot_readable = perp_readable = False
+    if can_spot:
         status, spot = await spot_rest.signed("GET", "/api/v1/accounts")
-        if _success(status, spot, code_field="code"):
-            markets.append("spot")
-    if "futures" in permissions:
+        spot_readable = _success(status, spot, code_field="code")
+    if can_perp:
         status, fut = await futures_rest.signed(
             "GET", "/api/v1/account-overview", {"currency": "USDT"}
         )
-        if _success(status, fut, code_field="code"):
-            markets.append("perp")
-    if not markets:
+        perp_readable = _success(status, fut, code_field="code")
+    access = _market_access({
+        "spot": _market_issue(can_spot, spot_readable), "perp": _market_issue(can_perp, perp_readable),
+    })
+    if not access["markets"]:
         raise CredentialPolicyViolation("trading_permission_missing")
     remote = data.get("uid") or data.get("userId")
     return {
         "remoteAccountId": str(remote) if remote else None,
-        "markets": markets,
+        **access,
         "permissions": sorted(permissions),
         "withdrawalDisabled": True,
     }
@@ -490,14 +531,12 @@ async def verify_mexc(rest, fut) -> dict:
         raise CredentialVerificationError("withdrawal_permission_unverified")
     status, ident = await rest.signed("GET", "/api/v3/uid")
     uid = ident.get("uid") if status == 200 and isinstance(ident, dict) else None
-    markets = ["spot"]
     fut_status, fut_body = await fut.signed("GET", "/api/v1/private/account/assets")
     _raise_if_unavailable(fut_status)
-    if fut_status == 200 and isinstance(fut_body, dict) and fut_body.get("code") == 0:
-        markets.append("perp")
+    perp_readable = fut_status == 200 and isinstance(fut_body, dict) and fut_body.get("code") == 0
     return {
         "remoteAccountId": str(uid) if uid is not None else None,
-        "markets": markets,
+        **_market_access({"spot": None, "perp": _market_issue(True, perp_readable)}),
         "withdrawalDisabled": True,
     }
 
@@ -519,15 +558,14 @@ async def verify_okx(rest) -> dict:
         raise CredentialPolicyViolation("withdrawal_permission_enabled")
     if "trade" not in permissions:
         raise CredentialPolicyViolation("trading_permission_missing")
-    markets = ["spot"]
-    if str(data.get("acctLv") or "") in {"2", "3", "4"}:
-        markets.append("perp")
+    # The account mode, not the key, decides whether derivatives can be traded.
+    derivatives = str(data.get("acctLv") or "") in {"2", "3", "4"}
     return {
         "remoteAccountId": (
             str(data.get("uid") or data.get("mainUid"))
             if data.get("uid") or data.get("mainUid") else None
         ),
-        "markets": markets,
+        **_market_access({"spot": None, "perp": None if derivatives else "futures_not_activated"}),
         "withdrawalDisabled": True,
     }
 
@@ -538,17 +576,17 @@ async def verify_phemex(rest) -> dict:
     # on the withdrawal history (probed 2026-07-27), so no read separates the
     # two and the only write that would is the withdrawal itself. The spec
     # carries that exception; see credentials.py.
-    markets: list[str] = []
     status, spot = await rest.signed("GET", "/spot/wallets")
-    if _success(status, spot, code_field="code") and isinstance(spot.get("data"), list):
-        markets.append("spot")
+    spot_readable = _success(status, spot, code_field="code") and isinstance(spot.get("data"), list)
     status, fut = await rest.signed(
         "GET", "/g-accounts/accountPositions", {"currency": "USDT"}
     )
     fut_data = fut.get("data") if _success(status, fut, code_field="code") else None
-    if isinstance(fut_data, dict) and isinstance(fut_data.get("positions"), list):
-        markets.append("perp")
-    if not markets:
+    perp_readable = isinstance(fut_data, dict) and isinstance(fut_data.get("positions"), list)
+    access = _market_access({
+        "spot": _market_issue(True, spot_readable), "perp": _market_issue(True, perp_readable),
+    })
+    if not access["markets"]:
         raise CredentialVerificationError("credential_check_failed")
     account = fut_data.get("account") if isinstance(fut_data, dict) else None
     remote = None
@@ -559,7 +597,7 @@ async def verify_phemex(rest) -> dict:
                 break
     return {
         "remoteAccountId": str(remote) if remote is not None else None,
-        "markets": markets,
+        **access,
         "credentialType": API_KEY,
     }
 

@@ -2,7 +2,8 @@
 
 Venue shapes:
 - One host, one endpoint family for both markets: POST /api/v5/trade/order with
-  instId (DOGE-USDT vs DOGE-USDT-SWAP). Native MARKET has no submitted price;
+  instId (DOGE-USDT vs DOGE-USDT-SWAP). SPOT sends `market`, SWAP sends
+  `optimal_limit_ioc`: neither carries a price and neither can rest in the book.
   SPOT explicitly uses tgtCcy=base_ccy so the engine's base-sized instruction
   stays base-sized on the wire. Envelope: HTTP 200 + {code, msg, data}; success is code=="0";
   order-level rejects arrive as code "1" + data[0].sCode/sMsg.
@@ -39,7 +40,6 @@ from typing import TYPE_CHECKING, Any
 from executor.adapters.credentials import MARGIN_MODES, TradingCredentials
 from executor.adapters.dispatch import (
     checkpoint_dispatch,
-    checkpoint_order,
     dispatch_details,
     dispatch_native_position_reader,
     execution_attempt_id,
@@ -56,11 +56,13 @@ from executor.adapters.private import (
 from executor.adapters.quant import (
     parse_fees,
     parse_nonnegative_quantity,
+    zero_fill_reason,
     parse_position_leverage,
     prepare_order,
+    spot_funds,
 )
 from executor.adapters.rest import NotSentError, OkxRest, SendFn, TransportError
-from executor.adapters.verification import verify_okx
+from executor.adapters.verification import balance_read_error, verify_okx
 from executor.capacity import scale_qty
 from executor.execution import (
     SETUP_ERROR_MARGIN_MODE_UNAVAILABLE,
@@ -226,6 +228,15 @@ class OkxAdapter:
                                  reject_class=RejectClass.POSITION_MODE)
         return row, qty
 
+    async def _balance(self, coin: str) -> dict | None:
+        status, body = await self._rest.signed("GET", "/api/v5/account/balance", {"ccy": coin})
+        accounts = body.get("data") if _ok(status, body) else None
+        if not isinstance(accounts, list):
+            raise balance_read_error("okx balance", status,
+                                     denied=classify(*_code_msg(status, body)) is RejectClass.PERMISSION)
+        details = accounts[0].get("details") if accounts else []
+        return next((item for item in (details or []) if str(item.get("ccy") or "").upper() == coin.upper()), None)
+
     async def position_snapshot(self, leg: LegKey) -> PositionSnapshot:
         if leg.market == MARKET_PERP:
             active = self._active_position(await self._position_rows(leg))
@@ -239,26 +250,18 @@ class OkxAdapter:
                                     liquidation_price=parse_liquidation_price(row.get("liqPx")) if qty else None,
                                     margin_mode=row["mgnMode"])
 
-        status, body = await self._rest.signed(
-            "GET", "/api/v5/account/balance", {"ccy": leg.base_asset},
-        )
-        accounts = body.get("data") if _ok(status, body) else None
-        if not isinstance(accounts, list):
-            raise TransportError(f"okx spot balance failed: HTTP {status}")
-        details = accounts[0].get("details") if accounts else []
-        row = next(
-            (
-                item for item in (details or [])
-                if str(item.get("ccy") or "").upper()
-                == leg.base_asset.upper()
-            ),
-            None,
-        )
+        row = await self._balance(leg.base_asset)
         if row is None:
             return PositionSnapshot(0.0, None, 0.0)
         total = max(0.0, float(row.get("cashBal") or 0.0))
         available = max(0.0, float(row.get("availBal") or 0.0))
         return PositionSnapshot(total, None, available, source_time_ms=int(row.get("uTime") or 0) or None)
+
+    async def available_funds(self, leg: LegKey):
+        if leg.market != MARKET_PERP:
+            return await spot_funds(self, leg)
+        row = await self._balance(leg.quote_asset)
+        return 0 if row is None else row["availEq"]
 
     # ---- metadata ----
 
@@ -332,7 +335,7 @@ class OkxAdapter:
             max_qty=max_qty,
             min_notional=0.0,  # OKX gates on minSz (base/contracts), not notional
             min_notional_reduce_only="exempt" if leg.market == MARKET_PERP else "apply",
-            # Native MARKET has no user-supplied limit price. The matching
+            # Neither order type carries a price of ours. The matching
             # engine applies its own current protection, so cached price bands
             # would only delay an order and reject a plan that may be valid now.
             buy_price_floor_frac=None,
@@ -501,10 +504,12 @@ class OkxAdapter:
         rounded = requested != qty
         cid = client_order_id or f"pt{uuid.uuid4().hex[:16]}"
         body: dict[str, Any] = {
-            "instId": leg.raw_symbol, "side": side, "ordType": "market",
-            "clOrdId": cid,
+            "instId": leg.raw_symbol, "side": side, "clOrdId": cid,
         }
         if contract is not None:
+            # Fills up to the venue's price limit and cancels the rest at once.
+            # A swap `market` order would leave the rest working at that limit.
+            body["ordType"] = "optimal_limit_ioc"
             ct_val, lot_sz = contract
             # prepare_order already floored the base quantity to a whole lot.
             # A second floor after float division can lose one valid lot.
@@ -534,6 +539,7 @@ class OkxAdapter:
             if reduce_only:
                 body["reduceOnly"] = True
         else:
+            body["ordType"] = "market"
             body["sz"] = qty_wire
             body["tdMode"] = "cash"
             # OKX defaults a market buy to quote-sized `sz`. Instructions size
@@ -668,25 +674,6 @@ class OkxAdapter:
 
     # ---- terminal state (ack is async) + reconciliation ----
 
-    async def _cancel_pending(self, leg: LegKey, cid: str, order_id: str | None) -> str | None:
-        """Request cancellation, leaving final truth to the order-status poll."""
-        body: dict[str, Any] = {"instId": leg.raw_symbol}
-        if order_id:
-            body["ordId"] = order_id
-        else:
-            body["clOrdId"] = cid
-        try:
-            status, resp = await self._rest.signed(
-                "POST", OkxRest.CANCEL_ORDER_PATH, body=body,
-            )
-        except TransportError as exc:
-            return f"cancel transport error: {exc}"
-        row = _first_row(resp)
-        if _ok(status, resp) and row is not None and str(row.get("sCode") or "0") == "0":
-            return None
-        code, msg = _code_msg(status, resp)
-        return f"cancel not confirmed: {code} {msg}".strip()
-
     def _private_fill(self, leg, cid, order_id, side):
         """Read the latest bound fill, including partials that cannot end a wait."""
         _, order = tracked_private_order(self, leg, cid, order_id, side=side)
@@ -713,38 +700,31 @@ class OkxAdapter:
                 except (TransportError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
                     return replace(pending, reject_reason=f"contract ctVal unavailable: {exc}")
 
-            # One addressed lookup, then one read after cancelling a proved live IOC.
+            try:
+                status, resp = await self._rest.signed("GET", "/api/v5/trade/order", params)
+            except TransportError as exc:
+                note, row = str(exc), None
+            else:
+                row = _first_row(resp) if _ok(status, resp) else None
+                if row is None:
+                    note = " ".join(_code_msg(status, resp))
             # Include fills that arrived on the socket while REST was in flight.
-            for after_cancel in (False, True):
-                try:
-                    status, resp = await self._rest.signed("GET", "/api/v5/trade/order", params)
-                except TransportError as exc:
-                    note, row = str(exc), None
-                else:
-                    row = _first_row(resp) if _ok(status, resp) else None
-                    if row is None:
-                        note = " ".join(_code_msg(status, resp))
-                fill = self._private_fill(leg, cid, pending.exchange_order_id, side)
-                pending = preserve_execution_evidence(fill, pending)
-                if row is not None:
-                    if not _matches_order(row, leg, cid, pending.exchange_order_id) or (
-                            order_id is None and row.get("clOrdId") != cid):
-                        return replace(pending, reject_reason="OKX order identity changed")
-                    terminal = str(row.get("state") or "") in _TERMINAL
-                    current = self._row_result(leg, requested, cid, row, order_id,
-                                               multiplier=multiplier, verify_size=verify_size)
-                    pending = preserve_execution_evidence(
-                        pending, current if terminal else replace(current, unknown=True),
-                    )
-                    if terminal:
-                        return pending
-                if fill is not None and not fill.unknown:
-                    return preserve_execution_evidence(pending, fill)
-                if after_cancel or (row is None and order_id is None):
-                    break
-                if pending.filled:
-                    await checkpoint_order(pending)
-                note = await self._cancel_pending(leg, cid, pending.exchange_order_id)
+            fill = self._private_fill(leg, cid, order_id, side)
+            pending = preserve_execution_evidence(fill, pending)
+            if row is not None:
+                if not _matches_order(row, leg, cid, pending.exchange_order_id) or (
+                        order_id is None and row.get("clOrdId") != cid):
+                    return replace(pending, reject_reason="OKX order identity changed")
+                terminal = str(row.get("state") or "") in _TERMINAL
+                current = self._row_result(leg, requested, cid, row, order_id,
+                                           multiplier=multiplier, verify_size=verify_size)
+                pending = preserve_execution_evidence(
+                    pending, current if terminal else replace(current, unknown=True),
+                )
+                if terminal:
+                    return pending
+            if fill is not None and not fill.unknown:
+                return preserve_execution_evidence(pending, fill)
             return replace(pending, reject_reason=f"unconfirmed after lookup ({note or 'no terminal state'})")
         except (asyncio.CancelledError, Exception):
             # Guard records the best known quantity even if the caller stopped waiting.
@@ -784,7 +764,8 @@ class OkxAdapter:
         filled = scale_qty(venue_filled, multiplier) if multiplier is not None else venue_filled
         if filled <= 0:
             return ExecutionResult(0.0, None, requested_qty=requested,
-                             client_order_id=rcid, exchange_order_id=oid)
+                             client_order_id=rcid, exchange_order_id=oid,
+                             reject_reason=zero_fill_reason(row.get("state")))
         avg = float(row.get("avgPx") or 0.0)
         # The order row carries the cumulative fee inline (negative = charged).
         fees = parse_fees([row], amount_field="fee", currency_field="feeCcy")

@@ -18,6 +18,7 @@ from executor.execution import (
     ENTRY_TURNOVER_LIMIT,
     OPEN_INTEREST_LIMIT,
     ORDER_INTERVAL_PENDING,
+    ZERO_FILL_CAUSES,
     ExecutionFee,
     ExecutionResult,
     ExecutionScope,
@@ -34,8 +35,8 @@ MAX_FRAME_BYTES = 1024 * 1024
 # loop that trades for everyone, so its frames are smaller.
 PERSONAL_FRAME_BYTES = 256 * 1024
 ACCOUNT_LABEL_MAX_LENGTH = 80
-# Signed, one-way performance samples share the authenticated channel.
-PROTOCOL_VERSION = 33
+# Engine and Guard must agree on sell headroom and the retryable quote minimum.
+PROTOCOL_VERSION = 34
 # Installation identity for the trusted, shared hosted service; never a user ID.
 HOSTED_IDENTITY = 0
 HOSTED_TARGET = "hosted"
@@ -338,6 +339,8 @@ ENTRY_REFUSAL_REASONS = frozenset({
 _PUBLIC_ORDER_REASONS = EXECUTOR_ERROR_CODES | ENTRY_REFUSAL_REASONS | {
     ENTRY_GRID_CHANGED, OPEN_INTEREST_LIMIT, ORDER_INTERVAL_PENDING, "quote_changed",
 }
+_UNFILLED_REASONS = ZERO_FILL_CAUSES | {"oracle_price_limit", "invalid_price_tick", "cancelled", "expired"}
+_REJECTION_CODES = frozenset(reason.value for reason in RejectClass)
 _SUBMISSION_ERROR = re.compile(
     r"(?:http:[1-5][0-9]{2}(?::-?[0-9]{1,12})?|(?:adapter|transport):[A-Za-z_][A-Za-z0-9_]{0,79}|invalid_response:[1-5][0-9]{2})"
 )
@@ -353,8 +356,21 @@ def public_order_result(value: object) -> dict | None:
     if not isinstance(value, dict):
         raise GuardProtocolError("execution response is invalid")
     reason, submission = value.get("rejectReason"), value.get("submissionError")
-    if reason is not None and (not isinstance(reason, str) or reason not in _PUBLIC_ORDER_REASONS):
-        value = {**value, "rejectReason": None}
+    # Preserve a specific safe cause when the adapter has one. Otherwise
+    # expose only the normalized refusal or an unexplained terminal zero.
+    # Never turn a zero into a rejection, or an unknown into a zero.
+    if not isinstance(reason, str) or reason not in _PUBLIC_ORDER_REASONS:
+        code = None
+        if value.get("unknown") is False and value.get("filledQty") == 0:
+            rejection = value.get("rejectClass")
+            if isinstance(reason, str) and reason in _UNFILLED_REASONS:
+                code = reason
+            elif rejection is None:
+                code = "no_fill"
+            elif isinstance(rejection, str) and rejection in _REJECTION_CODES:
+                code = rejection
+        if code != reason:
+            value = {**value, "rejectReason": code}
     if submission is not None and not _valid_submission_error(submission):
         value = {**value, "submissionError": None}
     return value

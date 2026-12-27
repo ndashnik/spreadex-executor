@@ -43,12 +43,14 @@ from executor.adapters.quant import (
     parse_leverage,
     parse_margin_settings,
     parse_nonnegative_quantity,
+    zero_fill_reason,
     positive_filter_value,
     prepare_order,
+    spot_funds,
     spot_market_min_notional,
 )
 from executor.adapters.rest import NotSentError, SendFn, TransportError
-from executor.adapters.verification import verify_aster
+from executor.adapters.verification import balance_read_error, verify_aster
 from executor.budget import VenueBudget
 from executor.capacity import add_qty
 from executor.execution import (
@@ -265,7 +267,8 @@ class AsterAdapter:
         if (status != 200 or not isinstance(balances, list)
                 or any(not isinstance(item, dict) or not isinstance(item.get("asset"), str)
                        or not item["asset"] or item["asset"] != item["asset"].strip() for item in balances)):
-            raise TransportError(f"aster spot balance failed: HTTP {status}")
+            raise balance_read_error("aster spot balance", status,
+                                     denied=classify(_code(body), "") is RejectClass.PERMISSION)
         rows = [item for item in balances if item["asset"].upper() == leg.base_asset.upper()]
         source_time_ms = _position_time(body.get("updateTime"))
         if len(rows) > 1:
@@ -279,6 +282,14 @@ class AsterAdapter:
             raise TransportError("aster spot balance quantity is invalid")
         total = add_qty(available, locked)
         return PositionSnapshot(total, None, available, source_time_ms=source_time_ms)
+
+    async def available_funds(self, leg: LegKey):
+        if leg.market != MARKET_PERP:
+            return await spot_funds(self, leg)
+        status, rows = await self._fut.signed("GET", "/fapi/v3/balance")
+        if status != 200 or not isinstance(rows, list):
+            raise TransportError(f"aster futures balance failed: HTTP {status}", reject_class=classify(_code(rows), ""))
+        return next((row["availableBalance"] for row in rows if row["asset"] == leg.quote_asset), 0)
 
     # ---- metadata ----
 
@@ -602,7 +613,8 @@ class AsterAdapter:
             )
         if executed <= 0:
             return ExecutionResult(0.0, None, requested_qty=requested,
-                             client_order_id=cid, exchange_order_id=order_id)
+                             client_order_id=cid, exchange_order_id=order_id,
+                             reject_reason=zero_fill_reason(row.get("status")))
         # The order row has avgPrice, but per-coin fees live in userTrades —
         # prefer it for both (Binance pattern), fall back to avgPrice.
         avg: float | None = float(row.get("avgPrice") or 0.0) or None

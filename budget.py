@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 from executor import grvt
 from executor.adapters.dispatch import placement_budget
-from executor.adapters.rest import HttpResult, NotSentError
+from executor.adapters.rest import HttpResult, NotSentError, venue_code
 from executor.common.lighter import LIGHTER_DEPLOYMENTS
 from executor.execution import RejectClass
 from executor.protocol import GuardProtocolError, is_closing_portion, portion_orders
@@ -32,7 +32,7 @@ _CLOSE_ORDERS: ContextVar[dict | None] = ContextVar('guard_close_orders', defaul
 
 
 def _work_class(kind: str) -> str:
-    if kind not in ('background', 'trade', 'protect'):
+    if kind not in ('view', 'background', 'trade', 'protect'):
         raise ValueError('invalid request work class')
     return kind
 
@@ -43,6 +43,8 @@ def request_work(domain: str, method: str, payload) -> str:
         return "trade" if (domain, method) == ("control", "create_grant") else "background"
     if method == "execution_fees":
         return "background"
+    if method == "preview_balance":
+        return "view"
     if method == "place_portion":
         try:
             closing = is_closing_portion(portion_orders(payload.get("orders")))
@@ -211,6 +213,7 @@ class _Window:
     held: int = 0
     capacity: float = 0
     trade_blocked_until: float = 0
+    next_view: float = 0
 
     def prune(self, now: float) -> None:
         while self.entries and self.entries[0][0] <= now - self.period:
@@ -306,6 +309,9 @@ def _request_limits(exchange: str, method: str, parts, params: dict, body,
         # Browser-session endpoints publish no stable trading quota. Apply the
         # configurable local account ceiling to ALL calls, including orders.
         yield 'account', 'session', _ACCOUNT_REQUESTS_PER_SEC, 1, 1, 1
+        if _WORK.get() == 'view':
+            # An open panel must not keep an unpublished limit busy.
+            yield 'account', 'view', 6, 60, 1
     elif exchange == 'hyper':
         kind = data.get('type')
         if path == '/info':
@@ -372,11 +378,14 @@ def _request_limits(exchange: str, method: str, parts, params: dict, body,
     elif exchange == 'bitget':
         yield 'ip', 'requests', 6000, 60, 1, 1
         public = '/market/' in path or '/public/' in path
-        limit = 5 if path.endswith(('/settings', '/set-position-mode', '/set-hold-mode')) else 10
-        yield 'ip' if public else 'account', (method, path), 20 if public else limit, 1, 1
+        # UTA grants 20 reads/s per UID for this endpoint. Keep the normal
+        # protection reserve and the separate order and account settings limits.
+        limit = (20 if public or (method == 'GET' and path == '/api/v3/position/current-position') else
+                 5 if path.endswith(('/settings', '/set-position-mode', '/set-hold-mode')) else 10)
+        yield 'ip' if public else 'account', (method, path), limit, 1, 1
     elif exchange == 'okx':
         public = '/public/' in path or '/market/' in path
-        limit = (60 if path.endswith(('/order', '/cancel-order')) else
+        limit = (60 if path.endswith('/order') else
                  5 if path.endswith(('/config', '/set-position-mode')) else
                  20 if public else 10)
         yield 'ip' if public else 'account', (method, path), limit, 2, 1
@@ -430,6 +439,9 @@ class VenueBudget:
                                    if protection_reserve is None else protection_reserve)
         if not 0 < self.background_fraction <= 1 - self.protection_reserve < 1:
             raise ValueError('invalid Guard request budget fractions')
+        # A number on a screen takes the least, and stops first when a window fills.
+        self._fractions = {'protect': 1, 'trade': 1 - self.protection_reserve,
+                           'background': self.background_fraction, 'view': self.background_fraction / 2}
         self._windows: dict[tuple, _Window] = {}
         self._cooldowns: dict[tuple, float] = {}
         self._account_owners: dict[tuple[str, str], str] = {}
@@ -535,8 +547,9 @@ class VenueBudget:
     @contextmanager
     def work(kind: str):
         """The class of every request made inside: what the engine asks for
-        serves a deal (`trade`, a close `protect`); anything else, including a
-        key check a user asks for, is `background`."""
+        serves a deal (`trade`, a close `protect`); a number only shown to the
+        user is `view`; anything else, including a key check a user asks for,
+        is `background`."""
         token = _WORK.set(_work_class(kind))
         try:
             yield
@@ -607,8 +620,7 @@ class VenueBudget:
                owner_write: str | None = None, reservations: list | None = None) -> None:
         now = self._clock()
         kind = _WORK.get()
-        fraction = (1 if kind == 'protect' else 1 - self.protection_reserve
-                    if kind == 'trade' else self.background_fraction)
+        fraction = self._fractions[kind]
         profile = self._lighter_profile(account_id, exchange)
         parts = urlsplit(url)
         orders = _CLOSE_ORDERS.get() if kind == 'protect' else None
@@ -627,7 +639,7 @@ class VenueBudget:
         # owner's write pause, a Lighter quota, a full request window or a
         # venue's pause of that window after its rate-limit answer.
         delay = max(0.0, self._cooldowns.get((exchange, 'ip', egress_id, ('ban', parts.netloc)), 0) - now)
-        refused = {'reason': 'ban'}
+        refused, full = {'reason': 'ban'}, None
         if owner_write is not None and (wait := self._cooldowns.get(
                 (exchange, 'owner', owner_write, 'write'), 0) - now) > delay:
             delay, refused = wait, {'reason': 'owner_write'}
@@ -641,29 +653,35 @@ class VenueBudget:
             if window is None:
                 window = _Window(period)
             # Closing can need cold public metadata as well as private reads.
-            # Only the local background-only ceiling has no protective caller.
-            share = 1 if group == 'background' else fraction
+            # Only a local ceiling of one work class has no other caller.
+            share = 1 if group == kind else fraction
             capacity = max(cost, math.floor(limit * share))
             weight = placement[0] if placement and legs and window not in legs[0] else 0
             hold = weight * len(legs) if weight else 0
             window_delay = window.delay(now, cost + hold, capacity)
+            if kind == 'view':
+                # Spread over the window: a burst would leave the rest of it blind.
+                window_delay = max(window_delay, window.next_view - now)
             if window_delay > 0 and scope == 'ip' and kind == 'trade':
                 # Discrete request weights can exhaust the trade share below its exact fraction.
                 window.trade_blocked_until = max(window.trade_blocked_until, now + window_delay)
             if window_delay > delay:
                 delay, refused = window_delay, {'reason': 'window', 'scope': scope, 'group': group,
                                                 'used': window.used, 'capacity': capacity}
+                full = key
                 if window.held or hold:
                     refused.update(held=window.held, placement=hold)
             if (pause := self._cooldowns.get(key, 0) - now) > delay:
-                delay, refused = pause, {'reason': 'venue_pause', 'scope': scope, 'group': group}
-            pending.append((key, window, cost, limit, weight))
+                delay, refused, full = pause, {'reason': 'venue_pause', 'scope': scope, 'group': group}, None
+            pending.append((key, window, cost, limit, weight, capacity))
         if delay > 0:
             raise NotSentError('exchange request budget is exhausted', reject_class=RejectClass.RATE_LIMIT,
-                               retry_after_sec=delay, budget={'work': kind, **refused})
+                               retry_after_sec=delay, budget={'work': kind, **refused}, window=full)
         # Spend every applicable budget atomically, after all checks succeeded.
-        for key, window, cost, limit, weight in pending:
+        for key, window, cost, limit, weight, capacity in pending:
             self._windows[key] = window
+            if kind == 'view':
+                window.next_view = now + window.period * cost / capacity
             entry = (now, cost)
             window.entries.append(entry)
             window.used += cost
@@ -738,7 +756,7 @@ class VenueBudget:
                     wait = result.retry_after_sec if result.retry_after_sec is not None else period
                     self.defer(key, wait)
             return  # a refused handshake pauses connection attempts, never REST requests
-        code = body.get('code', body.get('retCode', body.get('label', body.get('error'))))
+        code = venue_code(body)
         if exchange == 'okx':
             rows = body.get('data')
             if isinstance(rows, list) and rows and isinstance(rows[0], dict):

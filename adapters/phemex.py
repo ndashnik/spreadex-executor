@@ -37,10 +37,12 @@ from executor.adapters.quant import (
     parse_fees,
     parse_leverage,
     parse_nonnegative_quantity,
+    zero_fill_reason,
     prepare_order,
+    spot_funds,
 )
 from executor.adapters.rest import NotSentError, PhemexRest, SendFn, TransportError
-from executor.adapters.verification import verify_phemex
+from executor.adapters.verification import balance_read_error, verify_phemex
 from executor.execution import (
     ExecutionFee,
     ExecutionResult,
@@ -135,13 +137,15 @@ class PhemexAdapter:
     async def verify_credentials(self) -> dict:
         return await verify_phemex(self._rest)
 
-    async def _perp_positions(self, leg: LegKey) -> list[dict]:
+    async def _perp_account(self, leg: LegKey) -> dict:
         status, body = await self._rest.signed("GET", "/g-accounts/accountPositions", {"currency": leg.quote_asset})
         data = body.get("data") if _ok(status, body) else None
-        rows = data.get("positions") if isinstance(data, dict) else None
-        if not isinstance(rows, list):
-            raise TransportError(f"phemex position query failed: HTTP {status}")
-        return [row for row in rows if row.get("symbol") == leg.raw_symbol]
+        if not isinstance(data, dict) or not isinstance(data.get("positions"), list):
+            raise balance_read_error("phemex position query", status, denied=status in (401, 403))
+        return data
+
+    async def _perp_positions(self, leg: LegKey) -> list[dict]:
+        return [row for row in (await self._perp_account(leg))["positions"] if row.get("symbol") == leg.raw_symbol]
 
     async def position_snapshot(self, leg: LegKey) -> PositionSnapshot:
         if leg.market == MARKET_PERP:
@@ -186,7 +190,7 @@ class PhemexAdapter:
         status, body = await self._rest.signed("GET", "/spot/wallets")
         rows = body.get("data") if _ok(status, body) else None
         if not isinstance(rows, list):
-            raise TransportError(f"phemex spot balance failed: HTTP {status}")
+            raise balance_read_error("phemex spot balance", status, denied=status in (401, 403))
         row = next(
             (
                 item for item in rows
@@ -200,6 +204,12 @@ class PhemexAdapter:
         total = _from_ev(row.get("balanceEv"))
         locked = _from_ev(row.get("lockedTradingBalanceEv"))
         return PositionSnapshot(total, None, max(0.0, total - locked))
+
+    async def available_funds(self, leg: LegKey):
+        if leg.market != MARKET_PERP:
+            return await spot_funds(self, leg)
+        account = (await self._perp_account(leg))["account"]
+        return float(account["accountBalanceRv"]) - float(account["totalUsedBalanceRv"])
 
     # ---- metadata ----
 
@@ -477,7 +487,8 @@ class PhemexAdapter:
                 avg = quote / filled if quote > 0 else 0.0
         if filled <= 0:
             return ExecutionResult(0.0, None, requested_qty=requested,
-                             client_order_id=rcid, exchange_order_id=oid)
+                             client_order_id=rcid, exchange_order_id=oid,
+                             reject_reason=zero_fill_reason(row.get("ordStatus")))
         if is_perp:
             fees = parse_fees([row], amount_field="cumFeeRv", currency_field="currency")
         else:
