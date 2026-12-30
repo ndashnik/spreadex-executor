@@ -650,11 +650,11 @@ sudo spreadex restore
 в каталог с исходниками релиза и соберите образ.
 
 ```bash
-sudo docker build --pull --no-cache --platform linux/amd64 -t spreadex-executor:0.1.4 .
+sudo docker build --pull --no-cache --platform linux/amd64 -t spreadex-executor:0.1.5 .
 ```
 
 Сохраните в этом каталоге файл `engine.pub` из того же проверенного релиза
-на GitHub. Выполните `sudo bash manage.sh install spreadex-executor:0.1.4`.
+на GitHub. Выполните `sudo bash manage.sh install spreadex-executor:0.1.5`.
 Введите Owner ID из окна **Настроить свой сервер**, IPv4-адрес вашего VPS,
 адрес WSS из релиза и токен Telegram-бота. Затем привяжите бота,
 зарегистрируйте публичный ключ и активируйте сервер, как описано выше.

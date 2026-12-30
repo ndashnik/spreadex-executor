@@ -3,9 +3,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 
-from executor.adapters.credentials import MARGIN_MODES, requires_order_leverage
+from executor.adapters.credentials import MARGIN_MODES, SPECS, requires_order_leverage
 from executor.capacity import exact
-from executor.models import OPEN_SIZE_UNITS, LegKey
+from executor.models import MARKET_PERP, OPEN_SIZE_UNITS, LegKey
 
 PHASE_OPEN = "open"
 PHASE_CLOSE = "close"
@@ -55,7 +55,8 @@ class LegMargin:
     """
 
     mode: str
-    leverage: int
+    leverage: int | float
+    account_mode: bool = False
 
     @classmethod
     def parse(cls, payload: object, name: str) -> "LegMargin":
@@ -65,15 +66,17 @@ class LegMargin:
         if mode not in MARGIN_MODES:
             raise DealValidationError(f"{name}.mode must be one of {MARGIN_MODES}")
         value = _require_number(payload.get("leverage"), f"{name}.leverage")
-        if not float(value).is_integer():
+        # A confirmed account observation can contain fractional leverage.
+        # The guard separately restricts every leverage write to integers.
+        account_mode = payload.get("scope") == "account"
+        if not account_mode and not value.is_integer():
             raise DealValidationError(f"{name}.leverage must be an integer")
-        leverage = int(value)
-        if leverage <= 0:
+        if value <= 0:
             raise DealValidationError(f"{name}.leverage must be positive")
-        return cls(mode=mode, leverage=leverage)
+        return cls(mode=mode, leverage=int(value) if value.is_integer() else value, account_mode=account_mode)
 
     def as_payload(self) -> dict:
-        return {"mode": self.mode, "leverage": self.leverage}
+        return {"mode": self.mode, "leverage": self.leverage, **({"scope": "account"} if self.account_mode else {})}
 
 
 @dataclass(frozen=True)
@@ -89,10 +92,27 @@ class PositionLeverage:
         return {"mode": self.mode, key: self.leverage}
 
 
+def uses_order_margin(leg: LegKey) -> bool:
+    spec = SPECS.get(leg.exchange)
+    return leg.market == MARKET_PERP and spec is not None and spec.order_margin_mode
+
+
+def uses_renewed_margin(leg: LegKey, margin: Mapping, *, flat: bool, require_order_scope: bool = True) -> bool:
+    """Account mode binds every entry. An order mode selects the bucket only from flat."""
+    spec = SPECS.get(leg.exchange)
+    if leg.market != MARKET_PERP or spec is None:
+        return False
+    if requires_order_leverage(leg.exchange, margin["mode"]):
+        return True
+    if spec.account_margin_mode:
+        return margin.get("scope") == "account"
+    return flat and spec.order_margin_mode and (not require_order_scope or margin.get("scope") == "order")
+
+
 def opening_authorization_params(
-    params: Mapping[str, object] | None, buy: LegKey, sell: LegKey, *, renewal: bool,
+    params: Mapping[str, object] | None, buy: LegKey, sell: LegKey, *, renewal: bool, require_order_scope: bool = False,
 ) -> dict | None:
-    """Renew an order with its order-level settings and current account setup."""
+    """Renew explicit entry terms without replaying historical account setup."""
     if params is None:
         return None
     result = dict(params)
@@ -100,7 +120,7 @@ def opening_authorization_params(
         setup = result.pop("margin", None) or {}
         margin = {
             role: setup[role] for role, leg in (("buy", buy), ("sell", sell))
-            if role in setup and requires_order_leverage(leg.exchange, setup[role]["mode"])
+            if role in setup and uses_renewed_margin(leg, setup[role], flat=True, require_order_scope=require_order_scope)
         }
         if margin:
             result["margin"] = margin

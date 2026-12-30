@@ -387,7 +387,7 @@ def _request_limits(exchange: str, method: str, parts, params: dict, body,
         public = '/public/' in path or '/market/' in path
         limit = (60 if path.endswith('/order') else
                  5 if path.endswith(('/config', '/set-position-mode')) else
-                 20 if public else 10)
+                 20 if public or path == '/api/v5/account/leverage-info' else 10)
         yield 'ip' if public else 'account', (method, path), limit, 2, 1
     elif exchange == 'gate':
         public = '/currency_pairs/' in path or '/contracts/' in path

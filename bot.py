@@ -137,7 +137,11 @@ def approval_text(row, language) -> str:
         lines.append(f"{marker} {exchange} {pair} · {labels[role]}")
         if role in margin:
             venue = f"{marker} {exchange}" if same_exchange else exchange
-            leverage.append(f"{t['leverage'].format(exchange=venue)}: <b>{margin[role]['leverage']}x</b>")
+            terms = margin[role]
+            value = _approval_number(terms["leverage"], language) + "x"
+            if terms.get("scope") == "account":
+                value += " · " + _card_field(terms["mode"].capitalize())
+            leverage.append(f"{t['leverage'].format(exchange=venue)}: <b>{value}</b>")
     ratio = _approval_number(row["anchor"]["value"], language, group_thousands=False)
     ratio_line = f"{t['price_ratio']}: <b>1:{ratio}</b>"
     if params is None:

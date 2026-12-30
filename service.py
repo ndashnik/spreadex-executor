@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 
 from executor import telemetry
 from executor.adapters.credentials import (
@@ -35,13 +36,14 @@ from executor.adapters.private_venues import (
     supports_rest_publication,
 )
 from executor.adapters.quant import inventory_dust
-from executor.adapters.rest import NotSentError, TransportError
+from executor.adapters.rest import REQUEST_LIFETIME_SEC, NotSentError, TransportError
 from executor.budget import PortionBudget, VenueBudget
 from executor.cache import AsyncTTLCache
 from executor.capacity import add_qty, exact
 from executor.command import command_deadline, command_is_current, finish_cleanup
 from executor.common.position_change import same_quantity
 from executor.common.public_errors import (
+    ACCOUNT_MARGIN_UNSUPPORTED,
     MARKET_API_UNSUPPORTED,
     ORDER_LEVERAGE_REQUIRED,
     normalize_execution_error_code,
@@ -53,6 +55,7 @@ from executor.execution import (
     OPEN_INTEREST_LIMIT,
     ORDER_INTERVAL_PENDING,
     SETUP_ERROR_MARGIN_MODE_UNAVAILABLE,
+    UnsupportedAccountMargin,
     SETUP_ERROR_POSITION_MODE_MISMATCH,
     ExecutionResult,
     ExecutionScope,
@@ -81,6 +84,8 @@ from executor.instructions import (
     opening_spread_floor,
     parse_opening_permission,
     parse_opening_policy,
+    uses_order_margin,
+    uses_renewed_margin,
 )
 from executor.lighter import LIGHTER_VENUES
 from executor.mexc_contracts import ContractMetadataError
@@ -302,6 +307,9 @@ class _Order:
     refreshed: bool = False
 
     def validate_opening(self) -> None:
+        if check := getattr(self.adapter, "opening_margin_refusal", None):
+            if reason := check(self.leg, self.margin):
+                raise NotSentError(reason, reject_class=RejectClass.PERMISSION)
         feed = _entry_feed(self.adapter, self.leg)
         if feed is not None and feed.entry_limited(self.leg, self.scope.authorization_id):
             raise NotSentError(OPEN_INTEREST_LIMIT, reject_class=RejectClass.SYMBOL_REDUCE_ONLY)
@@ -663,7 +671,12 @@ class ExecutionGuard:
             scope = parse_scope(payload.get("scope"))
             async with asyncio.timeout(self.guard_settings.request_timeout_sec), self._deal_locks.hold(("claim", scope.grant_id)):
                 await self._grant_for_scope(scope, allow_pending=True)
-                return await self._margin_settings(scope)
+                opening_margin = None
+                if scope.authorization_id and any(uses_order_margin(leg) for leg in (scope.buy_leg, scope.sell_leg)):
+                    order = await self.store.order_authorization(scope, required=False, enforce_active=False)
+                    if order is not None and order["status"] == "active":
+                        opening_margin = self._order_terms(scope, order).get("margin")
+                return await self._margin_settings(scope, opening_margin=opening_margin)
         if method == "validate_grant":
             scope = parse_scope(payload.get("scope"))
             if set(payload) - {"scope", "authorizationHash"}:
@@ -857,7 +870,7 @@ class ExecutionGuard:
                         if method == "preview_taker_fee":
                             return {"takerFeePct": await self._taker_fee(adapter, leg)}
                         return instrument_payload(await self._instrument_for_margin(
-                            adapter, leg, payload.get("marginMode"), setup=True))
+                            adapter, leg, payload.get("marginMode"), purpose="preview"))
                 except (GuardPublicError, GuardProtocolError):
                     raise
                 except Exception as exc:
@@ -919,11 +932,17 @@ class ExecutionGuard:
         raise GuardProtocolError("unknown execution method")
 
     @staticmethod
-    def _confirmed_opening(scope: ExecutionScope, order: Mapping, confirmation: object) -> dict:
-        terms = opening_authorization_params(
-            parse_opening_permission(order["open_params"]), scope.buy_leg, scope.sell_leg,
+    def _order_terms(scope: ExecutionScope, order: Mapping) -> dict:
+        """The same approved settings drive confirmation and margin refresh."""
+        return parse_opening_permission(opening_authorization_params(
+            order["open_params"], scope.buy_leg, scope.sell_leg,
             renewal=order["id"] != order["order_id"],
-        )
+            require_order_scope=not order.get("keeps_original_setup"),
+        ))
+
+    @classmethod
+    def _confirmed_opening(cls, scope: ExecutionScope, order: Mapping, confirmation: object) -> dict:
+        terms = cls._order_terms(scope, order)
         if request_hash(terms) != confirmation:
             raise PermissionError("live execution grant does not match the deal")
         return terms
@@ -959,33 +978,20 @@ class ExecutionGuard:
             # blocked meanwhile: decide on the grant as it is now. A setup the venue
             # already accepted stays; nothing is sent once the grant cannot start.
             grant = await self._grant_for_scope(scope, allow_pending=True)
-            # Once per grant: a claimed or active one has been put on its setup, and
-            # a repeated claim must not ask the venue again. Its accounts may be in
-            # quarantine: that claim resumes a running deal.
+            # Only the first claim can configure the account. A replay reads
+            # current settings without applying setup or renewing approval.
             if (order["status"] if order is not None else grant["status"]) == "pending":
                 if {grant["buy_account_state"], grant["sell_account_state"]} != {"active"}:
                     raise ValueError("one or more exchange accounts are not active")
-                setup = {**grant, "open_params": order["open_params"]} if order is not None else grant
-                if grant["status"] == "pending" and grant.get("committed_at") is None:
+                initial = grant["status"] == "pending" and grant.get("committed_at") is None
+                if initial:
                     if open_params is not None:
                         initial_buy = await self._detached_open_position(scope)
-                    # Only the first explicit setup can configure the account.
-                    # Adding an entry is never an instruction to restore it.
-                    await self._apply_setup(scope, setup)
-                elif open_params is not None:
-                    observed = await self._check_margin(scope, open_params)
-            if observed is None and open_params is not None:
-                observed = await self._margin_settings(scope)
-            if grant["status"] == "pending" and open_params is not None:
-                if observed["errors"]:
-                    raise GuardPublicError("venue_setup_failed", exchange=observed["errors"][0]["exchange"])
-                for role, value in (open_params.get("margin") or {}).items():
-                    actual = observed["margin"][role]
-                    leg = scope.buy_leg if role == "buy" else scope.sell_leg
-                    if actual is not None and (actual["mode"] != value["mode"]
-                                               or ("leverage" in actual and actual != value
-                                                   and not requires_order_leverage(leg.exchange, value["mode"]))):
-                        raise GuardPublicError("venue_setup_failed", exchange=leg.exchange)
+                    await self._apply_setup(scope, {**grant, "open_params": stored_open_params})
+                if open_params is not None:
+                    observed = await self._check_margin(scope, open_params, initial=initial)
+            elif open_params is not None:
+                observed = await self._margin_settings(scope, opening_margin=open_params.get("margin"))
             claimed = await self.store.claim_grant(
                 grant_id=scope.grant_id,
                 deal_id=scope.deal_id,
@@ -1033,28 +1039,37 @@ class ExecutionGuard:
             raise GuardPublicError("position_check_required", exchange=buy_leg.exchange)
         return PositionSnapshot(snapshot.signed_qty, None, cost_usd=exact(snapshot.signed_qty) * exact(bid))
 
-    async def _margin_settings(self, scope: ExecutionScope) -> dict:
+    async def _margin_settings(self, scope: ExecutionScope, *, opening_margin: Mapping | None = None,
+                               require_entry: bool = False) -> dict:
         """Read configuration on user actions, never on the position poll timer.
 
         An adapter without a configuration reader reports unknown. Historical
         order parameters are intentions, not observations of the exchange.
         """
-        async def read(account_id, leg):
+        async def read(role, account_id, leg):
             if leg.market != MARKET_PERP:
                 return None, None
             try:
                 async with self.adapters.lease(account_id) as adapter:
-                    reader = getattr(adapter, "read_margin", None)
-                    value = await reader(leg) if reader is not None else None
+                    requested = (opening_margin or {}).get(role)
+                    if requested is not None and uses_order_margin(leg):
+                        value = await adapter.read_margin(leg, opening_mode=requested["mode"])
+                    else:
+                        reader = getattr(adapter, "read_margin", None)
+                        value = await reader(leg) if reader is not None else None
                 if value is not None and not isinstance(value, (LegMargin, PositionLeverage)):
                     raise ValueError("invalid venue margin observation")
                 return value and value.as_payload(), None
+            except UnsupportedAccountMargin:
+                if require_entry:
+                    raise GuardPublicError(ACCOUNT_MARGIN_UNSUPPORTED, exchange=leg.exchange) from None
+                return None, None
             except Exception as exc:
                 log.warning("margin read failed exchange=%s error=%s", leg.exchange, type(exc).__name__)
                 return None, dict(exchange=leg.exchange, code="venue_setup_failed")
 
         (buy, buy_error), (sell, sell_error) = await _read_together(
-            read(scope.buy_account_id, scope.buy_leg), read(scope.sell_account_id, scope.sell_leg))
+            read("buy", scope.buy_account_id, scope.buy_leg), read("sell", scope.sell_account_id, scope.sell_leg))
         return dict(margin=dict(buy=buy, sell=sell), checkedAt=int(time.time() * 1000),
                     errors=[error for error in (buy_error, sell_error) if error is not None])
 
@@ -1071,6 +1086,14 @@ class ExecutionGuard:
                     or not LEVERAGE_MIN <= value <= LEVERAGE_MAX):
                 raise GuardProtocolError("invalid leverage")
         return scope, changes
+
+    def _authorize_margin_write(self, account_id: str, leg: LegKey, adapter, margin: LegMargin | None) -> None:
+        if reason := self._dispatch_unavailable(account_id, adapter):
+            raise PermissionError(reason)
+        # Account modes cannot be switched by setup. A newer observation can
+        # invalidate the write while it waits for the venue request budget.
+        if self._uses_account_margin(leg) and (reason := adapter.opening_margin_refusal(leg, margin)):
+            raise GuardPublicError(reason, exchange=leg.exchange)
 
     async def set_leverage(self, payload: Mapping[str, object], *, expected: dict | None = None) -> dict:
         scope, changes = self.leverage_request(payload)
@@ -1095,6 +1118,7 @@ class ExecutionGuard:
                 if before["margin"][role]["leverage"] == value:
                     continue
                 leg, account_id = legs[role]
+                target = LegMargin(before["margin"][role]["mode"], value)
                 try:
                     async with self.adapters.lease(account_id) as adapter:
                         async def authorize():
@@ -1102,13 +1126,13 @@ class ExecutionGuard:
                             if grant[f"{role}_account_state"] != "active":
                                 raise GuardPublicError("account_check_required", exchange=leg.exchange)
                             await self.store.require_idle_position(scope, (role,))
-                            if reason := self._dispatch_unavailable(account_id, adapter):
-                                raise PermissionError(reason)
+                            self._authorize_margin_write(account_id, leg, adapter, target)
 
                         async def authorize_write():
                             position = await self.positions.rest(adapter, account_id, leg)
                             qty = position.signed_qty
-                            if not math.isfinite(qty) or qty == 0:
+                            if (not math.isfinite(qty) or qty == 0
+                                    or (uses_order_margin(leg) and position.margin_mode != target.mode)):
                                 raise GuardPublicError("position_check_required", exchange=leg.exchange)
                             if (qty > 0) != (role == "buy"):
                                 raise GuardPublicError("position_direction_mismatch", exchange=leg.exchange)
@@ -1116,7 +1140,7 @@ class ExecutionGuard:
 
                         await authorize()
                         with dispatch_scope(authorize=authorize_write):
-                            await adapter.set_leverage(leg, value, mode=before["margin"][role]["mode"])
+                            await adapter.set_leverage(leg, value, mode=target.mode)
                 except (GuardPublicError, PermissionError):
                     break
                 except Exception as exc:
@@ -1132,38 +1156,72 @@ class ExecutionGuard:
             await self.store.record_margin_change(scope, changes, after, finished=True)
             return after
 
-    async def _check_margin(self, scope: ExecutionScope, params: Mapping[str, object]) -> dict:
+    async def _check_margin(self, scope: ExecutionScope, params: Mapping[str, object], *, initial: bool) -> dict:
         expected = params.get("margin") or {}
-        observed = await self._margin_settings(scope)
+        observed = await self._margin_settings(scope, opening_margin=expected, require_entry=True)
         if observed["errors"]:
             raise GuardPublicError("venue_setup_failed", exchange=observed["errors"][0]["exchange"])
         for role, leg in (("buy", scope.buy_leg), ("sell", scope.sell_leg)):
             value, actual = expected.get(role), observed["margin"][role]
-            if actual is not None and requires_order_leverage(leg.exchange, actual["mode"]):
+            if actual is None:
+                if uses_order_margin(leg):
+                    raise GuardPublicError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, exchange=leg.exchange)
+                if initial:
+                    continue  # Account setup succeeded on a venue without a reader.
+            elif value and value.get("scope") == "account" and actual["mode"] != value["mode"]:
+                raise GuardPublicError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, exchange=leg.exchange)
+            elif requires_order_leverage(leg.exchange, actual["mode"]):
                 if value is None:
                     raise GuardPublicError(ORDER_LEVERAGE_REQUIRED, exchange=leg.exchange)
                 if value["mode"] == actual["mode"]:
                     continue
-            if value is not None and actual != value:
+            elif initial and not uses_order_margin(leg) and "leverage" not in actual:
+                # Effective leverage cannot verify an account setting.
+                if value is not None and value["mode"] == actual["mode"]:
+                    continue
+            if value is not None and (actual is None or actual["mode"] != value["mode"]
+                                      or actual.get("leverage") != value["leverage"]):
                 raise GuardPublicError("venue_setup_failed", exchange=leg.exchange)
         return observed
 
-    async def _instrument_for_margin(self, adapter, leg: LegKey, mode: object, *, setup=False) -> InstrumentMeta:
+    def _uses_account_margin(self, leg: LegKey) -> bool:
+        spec = self.credential_specs.get(leg.exchange)
+        return leg.market == MARKET_PERP and spec is not None and spec.account_margin_mode
+
+    @staticmethod
+    async def _verified_account_mode(adapter, leg: LegKey, requested: str | None, *, max_age: float) -> str:
+        try:
+            mode = await adapter.account_margin_mode(max_age=max_age)
+        except UnsupportedAccountMargin:
+            raise GuardPublicError(ACCOUNT_MARGIN_UNSUPPORTED, exchange=leg.exchange) from None
+        if mode not in MARGIN_MODES:
+            raise TransportError("account margin mode is unconfirmed")
+        if requested is not None and mode != requested:
+            raise GuardPublicError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, exchange=leg.exchange)
+        return mode
+
+    async def _instrument_for_margin(
+        self, adapter, leg: LegKey, mode: object, *, purpose: Literal["instrument", "preview", "setup"] = "instrument",
+    ) -> InstrumentMeta:
         if mode is not None and (not isinstance(mode, str) or mode not in MARGIN_MODES):
             raise GuardProtocolError("invalid margin mode")
-        meta = await read_instrument(adapter, leg, opening=setup)
-        if mode is None or leg.market != MARKET_PERP:
+        meta = await read_instrument(adapter, leg, opening=purpose != "instrument")
+        if leg.market != MARKET_PERP or (mode is None and purpose != "preview"):
             return meta
-        if meta.margin_modes is None or mode in meta.margin_modes:
-            read = getattr(adapter, "account_margin_modes", None)
-            # Setup reuses the preview's recent answer: a later account change
-            # is refused by the venue itself and updates that answer.
-            account_modes = None if read is None else await read(
-                mode, max_age=self.guard_settings.reverify_cache_sec,
-            )
-            if account_modes is None or mode in account_modes:
-                return meta
-        raise GuardPublicError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, exchange=leg.exchange)
+        if mode is not None and meta.margin_modes is not None and mode not in meta.margin_modes:
+            raise GuardPublicError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, exchange=leg.exchange)
+        max_age = self.guard_settings.reverify_cache_sec
+        if self._uses_account_margin(leg):
+            actual = await self._verified_account_mode(adapter, leg, mode, max_age=0 if purpose == "setup" else max_age)
+            if meta.margin_modes is not None and actual not in meta.margin_modes:
+                raise GuardPublicError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, exchange=leg.exchange)
+            if purpose == "preview":
+                return dataclasses.replace(meta, margin_modes=(actual,))
+        elif mode is not None and (read := getattr(adapter, "account_margin_modes", None)):
+            modes = await read(mode, max_age=max_age)
+            if modes is not None and mode not in modes:
+                raise GuardPublicError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, exchange=leg.exchange)
+        return meta
 
     async def _apply_setup(self, scope: ExecutionScope, grant: Mapping[str, object]) -> None:
         """Put both legs on their confirmed setup and open their private streams.
@@ -1182,20 +1240,23 @@ class ExecutionGuard:
             current = await self._grant_for_scope(scope, allow_pending=True)
             if {current["buy_account_state"], current["sell_account_state"]} != {"active"}:
                 raise GuardPublicError("account_check_required")
-            for account_id, _, adapter, _ in legs:
-                if reason := self._dispatch_unavailable(account_id, adapter):
-                    raise PermissionError(reason)
+            for account_id, leg, adapter, margin in legs:
+                self._authorize_margin_write(account_id, leg, adapter, margin)
 
         async def validate(_account_id, leg, adapter, margin):
             if margin is not None:
                 with _venue_unavailable(leg.exchange):
-                    await self._instrument_for_margin(adapter, leg, margin.mode, setup=True)
+                    await self._instrument_for_margin(adapter, leg, margin.mode, purpose="setup")
 
         async def configure(account_id, leg, adapter, margin):
             await authorize()
             try:
                 with _venue_unavailable(leg.exchange), dispatch_scope(authorize=authorize):
-                    error = await adapter.prepare_leg(leg, margin.mode, margin.leverage)
+                    if self._uses_account_margin(leg):
+                        # The pair just verified the mode. Only leverage is writable.
+                        error = await adapter.set_leverage(leg, margin.leverage, mode=margin.mode)
+                    else:
+                        error = await adapter.prepare_leg(leg, margin.mode, margin.leverage)
             except (PermissionError, GuardPublicError):
                 raise
             except Exception as exc:
@@ -1694,6 +1755,22 @@ class ExecutionGuard:
 
         async def refresh_account(account, owned):
             """Reuse the account's maintenance task; orders never await it."""
+            if account in margin_accounts and time.monotonic() >= owned["margin_due"]:
+                # Leave one HTTP request before expiry, at most half a short TTL.
+                ttl = self.guard_settings.reverify_cache_sec
+                timeout = min(REQUEST_LIFETIME_SEC, self.guard_settings.request_timeout_sec, ttl / 2)
+                interval = ttl - timeout
+                # Bound retries even if the lease is replaced or the read fails.
+                owned["margin_due"] = time.monotonic() + interval
+                try:
+                    async with asyncio.timeout(timeout):
+                        async with self.adapters.lease(account) as adapter:
+                            if adapter is owned["adapter"]:
+                                owned["margin_due"] = await adapter.refresh_account_margin(interval)
+                except (TimeoutError, TransportError, ValueError, CredentialVerificationError, PermissionError, LookupError):
+                    pass
+                except Exception:
+                    log.exception("account margin refresh failed")
             if owned["fee_legs"] and time.monotonic() >= owned["fee_due"]:
                 await refresh_fees(owned)
             if not owned["instrument_legs"] or time.monotonic() < owned["instrument_due"]:
@@ -1742,8 +1819,9 @@ class ExecutionGuard:
             owned["liquidation_due"] = started + delay if owned["liquidation_legs"] else 0.0
             changed.set()
 
-        def maintenance_due(owned):
+        def maintenance_due(account, owned):
             return min(owned["fee_due"] if owned["fee_legs"] else math.inf,
+                       owned["margin_due"] if account in margin_accounts else math.inf,
                        owned["instrument_due"] if owned["instrument_legs"] else math.inf)
 
         async def source(account: str) -> dict:
@@ -1761,6 +1839,7 @@ class ExecutionGuard:
                 current = sources[account] = {
                     "stack": stack, "adapter": adapter, "feeds": set(), "maintenance_task": None,
                     "fee_legs": set(), "fees": {}, "fee_due": 0.0, "fee_interval": interval,
+                    "margin_due": 0.0,
                     "instrument_legs": set(), "instrument_due": 0.0,
                     "instrument_interval": getattr(adapter, "instrument_refresh_interval_sec", interval),
                     "liquidation_reader": getattr(adapter, "liquidation_prices", None),
@@ -1899,6 +1978,7 @@ class ExecutionGuard:
                     # accounts, quotes and maintenance of the grant it replaces.
                     await release_unused()
                 liquidation_legs = {}
+                margin_accounts = set()
                 for grant_id, sub in grants.items():
                     roles = sub["roles"]
                     if roles is None:
@@ -1923,6 +2003,9 @@ class ExecutionGuard:
                                 continue
                             if not (position.signed_qty > 0 if role == "buy" else position.signed_qty < 0):
                                 continue
+                            if (getattr(owned["adapter"], "refresh_account_margin", None) is not None
+                                    and self.guard_settings.reverify_cache_sec > 0):
+                                margin_accounts.add(account)
                             price = position.liquidation_price
                             if owned["liquidation_reader"] is not None:
                                 proof = (role_state["generation"], role_state["revision"], position.signed_qty)
@@ -1947,7 +2030,7 @@ class ExecutionGuard:
                             risk_task = owned["liquidation_task"] = asyncio.create_task(refresh_liquidations(owned))
                         risk_task.add_done_callback(lambda _: changed.set())
                     task = owned["maintenance_task"]
-                    if (task is None or task.done()) and now >= maintenance_due(owned):
+                    if (task is None or task.done()) and now >= maintenance_due(account, owned):
                         with VenueBudget.work("background"):
                             task = owned["maintenance_task"] = asyncio.create_task(refresh_account(account, owned))
                         task.add_done_callback(lambda _: changed.set())
@@ -1967,8 +2050,8 @@ class ExecutionGuard:
                 if stale:
                     continue
                 now = time.monotonic()
-                wait = min((max(0.0, due - now) for owned in sources.values()
-                            for task, due in ((owned["maintenance_task"], maintenance_due(owned)),
+                wait = min((max(0.0, due - now) for account, owned in sources.items()
+                            for task, due in ((owned["maintenance_task"], maintenance_due(account, owned)),
                                               (owned["liquidation_task"], owned["liquidation_due"]
                                                if owned["liquidation_legs"] else math.inf))
                             if task is None or task.done()), default=heartbeat)
@@ -2273,28 +2356,35 @@ class ExecutionGuard:
         anchor = self._normalize_anchor(payload.get("anchor"))
         if "opening" not in payload or "openParams" in payload:
             raise GuardProtocolError("opening permission is required")
-        open_params = opening_authorization_params(
-            self._normalize_opening(payload.get("opening")), buy_leg, sell_leg,
-            renewal=payload.get("orderId") is not None,
-        )
-        if open_params is not None:
-            # Opening parameters carry both account setup and order leverage.
-            margin = open_params.get("margin") or {}
-            initial = payload.get("dealId") is None
-            for role, leg in (("buy", buy_leg), ("sell", sell_leg)):
-                value = margin.get(role)
-                if ((value is not None and leg.market != MARKET_PERP)
-                        or initial and leg.market == MARKET_PERP and value is None):
-                    raise GuardProtocolError("margin settings do not match the deal legs")
-                if (value is not None and (initial or requires_order_leverage(leg.exchange, value["mode"]))
-                        and not LEVERAGE_MIN <= value["leverage"] <= LEVERAGE_MAX):
-                    setting = "initial leverage" if initial else "order leverage"
-                    raise GuardProtocolError(f"{setting} is outside the supported input range")
+        open_params = self._normalize_opening(payload.get("opening"))
         if open_params is None:
             if payload.get("openTarget") is not None:
                 raise GuardProtocolError("position authorization cannot contain an open target")
             open_target = None
         else:
+            # Opening parameters carry both account setup and order leverage.
+            margin = open_params.get("margin") or {}
+            initial = payload.get("dealId") is None
+            for role, leg in (("buy", buy_leg), ("sell", sell_leg)):
+                value = margin.get(role)
+                if value is None:
+                    if initial and leg.market == MARKET_PERP:
+                        raise GuardProtocolError("margin settings do not match the deal legs")
+                    continue
+                if leg.market != MARKET_PERP or (value.get("scope") == "account" and not self._uses_account_margin(leg)):
+                    raise GuardProtocolError("margin settings do not match the deal legs")
+                if initial or requires_order_leverage(leg.exchange, value["mode"]):
+                    leverage = value["leverage"]
+                    if not isinstance(leverage, int) or not LEVERAGE_MIN <= leverage <= LEVERAGE_MAX:
+                        setting = "initial leverage" if initial else "order leverage"
+                        raise GuardProtocolError(f"{setting} is outside the supported input range")
+                if uses_order_margin(leg):
+                    # Only the normalized user confirmation can authorize a
+                    # future entry from flat. An account setting alone cannot.
+                    margin[role] = {**value, "scope": "order"}
+            open_params = opening_authorization_params(
+                open_params, buy_leg, sell_leg, renewal=payload.get("orderId") is not None,
+            )
             open_target = self._normalize_open_target(
                 payload.get("openTarget"), open_params=open_params,
             )
@@ -2333,7 +2423,11 @@ class ExecutionGuard:
             # Check both accounts before contacting either venue. Polls for an
             # existing approval have already returned from the journal above.
             accounts = {}
-            for account_id, leg in legs:
+            for role, (account_id, leg) in zip(("buy", "sell"), legs):
+                if open_params is not None and self._uses_account_margin(leg):
+                    terms = open_params.get("margin", {}).get(role)
+                    if not terms or terms.get("scope") != "account":
+                        raise GuardPublicError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, exchange=leg.exchange)
                 if account_id not in accounts:
                     accounts[account_id] = await self.store.recoverable_account(user_id=user_id, account_id=account_id)
                 if self.verify_instruments and accounts[account_id]["exchange"] != leg.exchange:
@@ -3547,8 +3641,6 @@ class ExecutionGuard:
             if order.request["phase"] != "open":
                 continue
             reason = getattr(order.adapter, "opening_permission_refusal", None)
-            if reason is None and (check := getattr(order.adapter, "opening_margin_refusal", None)):
-                reason = check(order.leg, order.margin)
             if reason is not None:
                 refused[order.client_order_id] = (RejectClass.PERMISSION, reason)
                 continue
@@ -3702,6 +3794,15 @@ class ExecutionGuard:
                     raise PermissionError("opening order authorization is missing")
                 if order["status"] != "active":
                     raise PermissionError("opening order authorization is not active")
+                ledger = grant.get("position_ledger")
+                if ledger is None:
+                    raise AuthorizationIntegrityError("authorization has no position ledger")
+                flat = ledger[leg_role]["qty"] == 0
+                value = order["open_params"].get("margin", {}).get(leg_role)
+                if value is not None:
+                    original = order["id"] == order["order_id"] or (flat and facts["keeps_original_setup"])
+                    if original or uses_renewed_margin(leg, value, flat=flat):
+                        command.margin = LegMargin.parse(value, f"margin.{leg_role}")
             if facts["account_state"] == "needs_attention":
                 # Validate the account and instruction before any venue work.
                 # Recovery runs outside financial role locks; this request only
@@ -3767,12 +3868,16 @@ class ExecutionGuard:
                     return budget_wait(exc) or refusal(RejectClass.FEE_CHANGED, "account commission is not ready")
                 if expected_fee is None or fee != expected_fee:
                     return refusal(RejectClass.FEE_CHANGED, "account commission changed before admission")
-            # Editing limits preserves the approved mode for entries from flat,
-            # including a new cycle. A top-up uses the live position's mode.
-            if order is not None and (margin := _leg_margin(order, leg_role)) is not None:
-                if (order["id"] == order["order_id"] or requires_order_leverage(leg.exchange, margin.mode)
-                        or (facts["keeps_original_setup"] and grant["position_ledger"][leg_role]["qty"] == 0)):
-                    command.margin = margin
+            if order is not None and self._uses_account_margin(leg):
+                # A trigger may fire long after approval. Check before either
+                # leg is admitted, with a fresh read on each entry from flat.
+                try:
+                    await self._verified_account_mode(
+                        adapter, leg, command.margin.mode if command.margin else None,
+                        max_age=0 if flat else self.guard_settings.reverify_cache_sec,
+                    )
+                except GuardPublicError as exc:
+                    return refusal(RejectClass.PERMISSION, exc.code)
             if (prepare_submission := getattr(adapter, "prepare_submission", None)) is not None:
                 remaining = self.guard_settings.request_timeout_sec
                 if (deadline := command_deadline()) is not None:
@@ -3790,6 +3895,7 @@ class ExecutionGuard:
                             submission = await prepare_submission(
                                 leg, side, request["qty"], planned_price, client_order_id=client_order_id,
                                 reduce_only=request["reduceOnly"], margin=command.margin,
+                                **({"expected_flat": flat} if order is not None and uses_order_margin(leg) else {}),
                             )
                 except TimeoutError:
                     return refusal(RejectClass.ROUTE_UNAVAILABLE, "order preparation timed out")

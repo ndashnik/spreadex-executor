@@ -19,7 +19,9 @@ Venue shapes:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 import uuid
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -38,6 +40,7 @@ from executor.adapters.quant import (
 from executor.adapters.rest import BybitRest, NotSentError, SendFn, TransportError
 from executor.adapters.verification import verify_bybit
 from executor.capacity import add_qty
+from executor.common.public_errors import ACCOUNT_MARGIN_UNSUPPORTED
 from executor.execution import (
     SETUP_ERROR_MARGIN_MODE_UNAVAILABLE,
     ExecutionFee,
@@ -45,6 +48,7 @@ from executor.execution import (
     InstrumentMeta,
     PositionSnapshot,
     RejectClass,
+    UnsupportedAccountMargin,
     classify_reject,
     parse_liquidation_price,
     preserve_execution_evidence,
@@ -61,13 +65,14 @@ if TYPE_CHECKING:
 log = logging.getLogger("executor.adapters.bybit")
 
 _EXECUTION_MAX_PAGES = 12
+_ACCOUNT_MODES = {"REGULAR_MARGIN": "cross", "ISOLATED_MARGIN": "isolated", "PORTFOLIO_MARGIN": None}
 
 # Market-order terminal states; New/PartiallyFilled mean the venue is still working.
 TERMINAL_ORDER_STATUSES = frozenset({"Filled", "PartiallyFilledCanceled", "Cancelled", "Rejected", "Deactivated"})
 
 _CODES: dict[str, RejectClass] = {
     **dict.fromkeys(("10003", "10004", "10005", "10010", "33004"), RejectClass.PERMISSION),  # key/sign/permission/IP/expired
-    **dict.fromkeys(("10006", "10018"), RejectClass.RATE_LIMIT),
+    **dict.fromkeys(("429", "10006", "10018"), RejectClass.RATE_LIMIT),
     **dict.fromkeys(("110007", "170131"), RejectClass.INSUFFICIENT_FUNDS),
     # "orderQty will be truncated to zero": nothing is left to reduce, because
     # the position is smaller or other reduce-only orders already hold it.
@@ -120,6 +125,10 @@ class BybitAdapter:
             send=send, meter=meter, base=settings.bybit_rest)
         self._catalogs = catalogs
         self._closing = False
+        self._mode_lock = asyncio.Lock()
+        self._mode_refresh: object | None = None
+        self._account_mode: str | None = None
+        self._mode_read_at: float | None = None
 
     async def close(self) -> None:
         self._closing = True
@@ -280,26 +289,72 @@ class BybitAdapter:
 
     # ---- account setup ----
 
-    async def _account_margin_mode(self) -> str | None:
+    async def _read_account_mode(self) -> str:
         status, body = await self._rest.signed("GET", "/v5/account/info")
         account = body.get("result") if _ok(status, body) else None
         mode = account.get("marginMode") if isinstance(account, dict) else None
-        if mode == "PORTFOLIO_MARGIN":
-            return None
-        if mode not in {"REGULAR_MARGIN", "ISOLATED_MARGIN"}:
-            raise TransportError("bybit account margin mode is unconfirmed")
-        return "cross" if mode == "REGULAR_MARGIN" else "isolated"
+        if not isinstance(mode, str) or mode not in _ACCOUNT_MODES:
+            raise TransportError("bybit account margin mode is unconfirmed",
+                                 reject_class=classify(*_code_msg(status, body)))
+        return mode
 
-    async def read_margin(self, leg: LegKey) -> PositionLeverage | None:
-        mode = await self._account_margin_mode()
-        if mode is None:
+    async def refresh_account_margin(self, interval: float) -> float:
+        """Never hold the entry lock while refreshing another pair's account."""
+        now = time.monotonic()
+        if self._mode_read_at is not None and now < self._mode_read_at + interval:
+            return self._mode_read_at + interval
+        if self._mode_lock.locked() or self._mode_refresh is not None:
+            return now + interval
+        self._mode_refresh = token = object()
+        try:
+            mode = await self._read_account_mode()
+            if self._mode_refresh is token:
+                self._account_mode = mode
+                self._mode_read_at = now
+        finally:
+            if self._mode_refresh is token:
+                self._mode_refresh = None
+        return now + interval
+
+    async def account_margin_mode(self, *, max_age: float = 0) -> str:
+        requested = time.monotonic()
+        if self._mode_read_at is None or requested - self._mode_read_at >= max_age:
+            async with self._mode_lock:
+                now = time.monotonic()
+                # Fresh checks can share only a read begun after their request.
+                cutoff = now - max_age if max_age else requested
+                if self._mode_read_at is None or self._mode_read_at <= cutoff:
+                    # Supersede older reads even on failure, keeping a known
+                    # conflict visible to a peer already awaiting dispatch.
+                    self._mode_refresh = None
+                    self._mode_read_at = None
+                    self._account_mode = await self._read_account_mode()
+                    self._mode_read_at = now
+        current = _ACCOUNT_MODES[self._account_mode]
+        if current is None:
+            raise UnsupportedAccountMargin
+        return current
+
+    def opening_margin_refusal(self, leg: LegKey, margin: LegMargin | None) -> str | None:
+        """Check the latest observation before changing leverage or placing an order."""
+        if leg.market != MARKET_PERP:
             return None
+        if self._account_mode is None:
+            # A replacement adapter has no confirmation from the previous lease.
+            return SETUP_ERROR_MARGIN_MODE_UNAVAILABLE
+        mode = _ACCOUNT_MODES[self._account_mode]
+        if mode is None:
+            return ACCOUNT_MARGIN_UNSUPPORTED
+        if margin is not None and margin.mode != mode:
+            return SETUP_ERROR_MARGIN_MODE_UNAVAILABLE
+        return None
+
+    async def read_margin(self, leg: LegKey) -> PositionLeverage:
+        mode = await self.account_margin_mode()
         rows, _ = await self._linear_positions(leg)
         matching = [row for row in rows if isinstance(row, dict) and row.get("symbol") == leg.raw_symbol]
-        if not matching:
-            return None
         if len(matching) != 1 or str(matching[0].get("positionIdx")) != "0":
-            raise TransportError("bybit margin settings require one-way mode")
+            raise TransportError("bybit margin settings require one matching one-way position")
         return PositionLeverage(mode, parse_position_leverage(matching[0].get("leverage")))
 
     async def set_leverage(self, leg: LegKey, leverage: int, *, mode: str) -> None:
@@ -307,8 +362,13 @@ class BybitAdapter:
         status, body = await self._rest.signed(
             "POST", "/v5/position/set-leverage",
             body={"category": "linear", "symbol": leg.raw_symbol, "buyLeverage": value, "sellLeverage": value})
-        if not _ok(status, body) and _code_msg(status, body)[0] != "110043":
-            raise TransportError("bybit leverage change was refused")
+        code, message = _code_msg(status, body)
+        if status == 200 and code in {"0", "110043"}:
+            return
+        reason = classify(code, message)
+        if status != 200 or reason is RejectClass.RATE_LIMIT:
+            raise TransportError("bybit leverage change is unavailable", reject_class=reason)
+        raise ValueError("bybit leverage change was refused")
 
     async def prepare_leg(self, leg: LegKey, margin_mode: str | None,
                           leverage: int | None) -> str | None:
@@ -316,13 +376,17 @@ class BybitAdapter:
         if leg.market != MARKET_PERP or (margin_mode is None and leverage is None):
             return None
         try:
-            mode = await self._account_margin_mode()
-            if mode is None or (margin_mode is not None and margin_mode != mode):
+            mode = await self.account_margin_mode()
+            if margin_mode is not None and margin_mode != mode:
                 return f"{SETUP_ERROR_MARGIN_MODE_UNAVAILABLE}: bybit uses the account-wide margin mode"
             if leverage:
                 await self.set_leverage(leg, leverage, mode=mode)
+        except UnsupportedAccountMargin:
+            return f"{SETUP_ERROR_MARGIN_MODE_UNAVAILABLE}: bybit portfolio margin"
         except NotSentError:
             raise
+        except ValueError as exc:
+            return str(exc)
         except TransportError as exc:
             return f"venue unreachable during setup: {exc}"
         return None

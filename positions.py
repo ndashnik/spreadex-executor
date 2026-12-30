@@ -157,21 +157,24 @@ class PositionReader:
             self._funds_waiting[key] = self._clock()
         previous = self._funds.last(key)
         refused = previous is not None and previous[1] is None
+        wait = asyncio.timeout(FUNDS_ANSWER_SEC)
         try:
-            async with asyncio.timeout(FUNDS_ANSWER_SEC):
+            async with wait:
                 await self._funds.get(key, max_age=0 if refused else None)
         except (TransportError, TimeoutError) as exc:
-            if self._funds.last(key) is None or getattr(exc, "reject_class", None) is RejectClass.PERMISSION:
+            # The panel's deadline does not cancel the shared read. A timeout
+            # returned by the venue itself is still a transport failure.
+            if getattr(exc, "reject_class", None) is RejectClass.PERMISSION or (
+                not wait.expired() and self._funds.last(key) is None
+            ):
                 raise
         last = self._funds.last(key)
+        if wait.expired() and (last is None or (last[1] is None and key in self._funds_waiting)):
+            raise TransportError("balance refresh pending", reject_class=RejectClass.POSITION_PENDING)
         if last is None:
             raise TransportError(f"{leg.exchange} returned no readable free funds")
         age, amount = last
         if amount is None:
-            # A retry after a refusal can still be waiting for its turn. Keep
-            # the amount hidden and let the panel maintain its place in line.
-            if key in self._funds_waiting:
-                raise TransportError("balance refresh pending", reject_class=RejectClass.POSITION_PENDING)
             raise TransportError(f"{leg.exchange} refused the account", reject_class=RejectClass.PERMISSION)
         return age, amount
 

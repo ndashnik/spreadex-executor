@@ -70,6 +70,10 @@ SETUP_ERROR_POSITION_MODE_MISMATCH = "position_mode_mismatch"
 SETUP_ERROR_MARGIN_MODE_UNAVAILABLE = "margin_mode_unavailable"
 
 
+class UnsupportedAccountMargin(ValueError):
+    """The account has a confirmed mode in which no entry is supported."""
+
+
 @dataclass(frozen=True)
 class ExecutionScope:
     """Immutable user authorization attached to one live deal."""
@@ -699,8 +703,8 @@ class InstrumentMeta:
     # when a local owner approves a new spot balance / quote budget.
     base_asset: str | None = None
     quote_asset: str | None = None
-    # The margin modes this instrument offers, when the venue limits them per
-    # instrument (an isolated-only market). None: the venue's usual choice.
+    # Instrument-specific restrictions. A private preview may narrow its own
+    # copy to the selected account's mode. None allows the venue's usual choice.
     margin_modes: tuple[str, ...] | None = None
     # Some venues accept an exact remaining position outside the ordinary lot grid.
     # The signing precision is never a grid for partial orders.

@@ -50,9 +50,7 @@ class CredentialSpec:
     exchange: str
     fields: tuple[CredentialField, ...]
     markets: tuple[str, ...]
-    # Margin modes this venue can actually apply per position. Bybit UTA keeps
-    # it account-wide, so offering "isolated" there would be a choice the
-    # adapter silently downgrades — the UI needs to know before the user picks.
+    # Supported modes. An account-wide mode is read from the selected account.
     margin_modes: tuple[str, ...] = MARGIN_MODES
     # Whether this venue lets a read-only check settle the withdrawal grant of
     # the credential itself. False is a named, evidenced exception: the account
@@ -68,6 +66,10 @@ class CredentialSpec:
     self_hosted_credential_type: str | None = None
     # Modes in which an opening order carries an explicit leverage.
     order_leverage_modes: tuple[str, ...] = ()
+    # A flat instrument has independent leverage settings for each order mode.
+    order_margin_mode: bool = False
+    # Entry must use the account's existing mode and cannot switch it.
+    account_margin_mode: bool = False
 
     @property
     def required_fields(self) -> tuple[str, ...]:
@@ -100,6 +102,8 @@ class CredentialSpec:
             "markets": list(self.markets),
             "marginModes": list(self.margin_modes),
             "orderLeverageModes": list(self.order_leverage_modes),
+            **({"orderMarginMode": True} if self.order_margin_mode else {}),
+            **({"accountMarginMode": True} if self.account_margin_mode else {}),
             "ipWhitelist": self.ip_whitelist,
             "fields": [field.as_payload() for field in self.fields],
         }
@@ -165,7 +169,7 @@ SPECS: dict[str, CredentialSpec] = {
         self_hosted_credential_type=API_KEY,
     ),
     "bybit": CredentialSpec(
-        "bybit", _KEY_SECRET, ("spot", "perp"), margin_modes=("cross",),
+        "bybit", _KEY_SECRET, ("spot", "perp"), account_margin_mode=True,
     ),
     "gate": CredentialSpec("gate", _KEY_SECRET, ("spot", "perp")),
     "grvt": CredentialSpec(
@@ -213,6 +217,7 @@ SPECS: dict[str, CredentialSpec] = {
         "okx",
         (*_KEY_SECRET, CredentialField("passphrase", "Passphrase")),
         ("spot", "perp"),
+        order_margin_mode=True,
     ),
     "kraken": CredentialSpec("kraken", _KEY_SECRET, ("perp",), margin_modes=("isolated",)),
     # Probed 2026-07-27: key rights gate writes only. A key without the

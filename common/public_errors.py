@@ -3,6 +3,7 @@
 import re
 
 MARKET_API_UNSUPPORTED = "market_api_unsupported"
+ACCOUNT_MARGIN_UNSUPPORTED = "account_margin_unsupported"
 ORDER_LEVERAGE_REQUIRED = "order_leverage_required"
 RATE_LIMITED = "rate_limited"
 
@@ -22,6 +23,7 @@ EXECUTOR_ERROR_CODES = frozenset({
     "account_connect_unavailable",
     "account_has_open_positions",
     "account_label_taken",
+    ACCOUNT_MARGIN_UNSUPPORTED,
     "adl_account_missing",
     "api_wallet_unrecognized",
     "binance_alpha_session_expired",

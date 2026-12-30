@@ -190,6 +190,17 @@ class _Position:
     entry_order: tuple[str, str, str] | None = None  # authorization, side, wire client ID
     entry_fill: tuple[str, float] | None = None  # exchange order ID and cumulative quantity
     entry_cap: tuple[str, float] | None = None   # same pair from an open-interest cancellation
+    before_disconnect: PositionSnapshot | None = None  # veto only, never proof of a position
+
+    def disconnect(self) -> None:
+        # Keep the last observation of a margin bucket separate from the
+        # next subscription's frames, clocks and fill proofs.
+        if self.margin_mode is not None and self.frame is not None:
+            self.before_disconnect = self.value or self.frame
+        self.value = self.as_of = self.margin_mode = self.frame = self.check = None
+        self.settlements = self.frame_trade = self.balance_fill = None
+        self.changed_at = self.check_reason = self.recheck_qty = None
+        self.stamp = self.frames = self.changed_stamp = self.reads = 0
 
 
 _ReadToken = tuple[int, _Position | None, int, int, PositionSnapshot | None]
@@ -634,9 +645,19 @@ class PrivateFeed:
         """An untimed refusal can only describe an unchanged observation."""
         return not self.closed and not retired(self.adapter) and self.read_token(leg) == token
 
-    def requires_position_read(self, leg) -> bool:
+    def requires_position_read(self, leg, *, expected_flat: bool | None = None,
+                               expected_mode: str | None = None) -> bool:
         position = self.positions.get(self.key(leg))
-        return position is not None and position.needs_rest
+        if position is None:
+            return False
+        # A pending frame may veto an order, even on a fresh subscription
+        # with no previous mode. A closing frame cannot dictate the next mode.
+        frame = position.frame or position.before_disconnect
+        if position.needs_rest or position.value is not None or frame is None:
+            return position.needs_rest
+        if frame.signed_qty == 0:
+            return expected_flat is False
+        return expected_flat is True or (expected_mode is not None and frame.margin_mode != expected_mode)
 
     def accept_read(self, leg, snapshot: PositionSnapshot, token: _ReadToken, *,
                     newer_read_completed: bool = False, publication_qty: float | None = None,
@@ -653,7 +674,7 @@ class PrivateFeed:
         position = self.positions.get(self.key(leg))
         if position is not watched:
             return False  # This GET belongs to a different lifetime of the watch.
-        if position is None or (not self.connected and not position.needs_rest and position.refusal is None):
+        if position is None:
             return True
         if revision != position.revision and (position.needs_rest or position.refusal is not None):
             return False  # a GET begun before invalidation cannot clear it
@@ -680,6 +701,7 @@ class PrivateFeed:
                 and (source is None or position.as_of is None or source <= position.as_of)):
             return False
         if not self.connected or not self.protocol.subscription_valid:
+            position.before_disconnect = None
             position.needs_rest = False
             if position.refusal is not None:
                 position.refusal = None
@@ -806,6 +828,13 @@ class PrivateFeed:
         if (value.source_time_ms is not None and position.as_of is not None
                 and value.source_time_ms < position.as_of):
             return
+        # The first row of another subscription cannot resolve a different
+        # margin bucket. Keep the conflict through further outages until REST.
+        if position.before_disconnect is not None:
+            if position.before_disconnect.margin_mode != value.margin_mode:
+                position.needs_rest = True
+                position.revision = next(self._position_revisions)
+            position.before_disconnect = None
         previous = position.frame
         repeated_trade = (position_trade is not None and settlement is None and stamp == position.stamp
                           and position_trade == position.frame_trade and value == previous)
@@ -1009,6 +1038,7 @@ class PrivateFeed:
         return renewed
 
     def _confirm(self, position: _Position, value: PositionSnapshot, as_of: int | None):
+        position.before_disconnect = None
         position.refusal = None  # retire the verdict only after an accepted fresh read
         previous, previous_as_of = position.value, position.as_of
         # A margin bucket's time stays the record's ordering floor only.
@@ -1288,10 +1318,7 @@ class PrivateFeed:
                 self.ws = None
                 checks = [position.check for position in self.positions.values() if position.check is not None]
                 for position in self.positions.values():
-                    position.value = position.as_of = position.margin_mode = position.frame = position.check = None
-                    position.settlements = position.frame_trade = position.balance_fill = None
-                    position.changed_at = position.check_reason = position.recheck_qty = None
-                    position.stamp = position.frames = position.changed_stamp = position.reads = 0
+                    position.disconnect()
                 self.notify()
                 pending = [*tasks, *checks]
                 for task in pending:

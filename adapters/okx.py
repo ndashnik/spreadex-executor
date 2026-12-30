@@ -19,10 +19,9 @@ Venue shapes:
 - posMode is account-level net_mode (one-way); an order without the deal's
   setup uses the open position's tdMode: the private feed's confirmed position
   carries it with the quantity, else one REST position read decides.
-- An instrument keeps a cross and an isolated position in separate rows, each
-  with its own uTime, and a closed row leaves REST: a row's time dates that
-  margin bucket only (PositionSnapshot.margin_mode), never the instrument's
-  position, and a flat answer has no time.
+- Cross and isolated positions have separate rows and clocks. A query by
+  instId can include closed rows. Their uTime and leverage do not describe
+  the next entry.
 """
 
 from __future__ import annotations
@@ -89,8 +88,10 @@ log = logging.getLogger("executor.adapters.okx")
 
 
 _TERMINAL = {"filled", "canceled", "mmp_canceled"}
+_CRYPTO_TRADE_DENIED = "50123"
 
 _CODES: dict[str, RejectClass] = {
+    _CRYPTO_TRADE_DENIED: RejectClass.PERMISSION,
     # 51010 = Simple account mode, derivatives forbidden (live)
     **dict.fromkeys(("50105", "50110", "50111", "50113", "50114", "51010"), RejectClass.PERMISSION),
     **dict.fromkeys(("51008", "59200"), RejectClass.INSUFFICIENT_FUNDS),
@@ -368,15 +369,33 @@ class OkxAdapter:
 
     # ---- account setup ----
 
-    async def read_margin(self, leg: LegKey) -> PositionLeverage | None:
+    async def _open_margin_position(self, leg: LegKey) -> dict | None:
+        """Only an open position can supply a mode. Reject inconclusive flat reads."""
         rows = await self._position_rows(leg)
-        if not rows:
-            return None
-        row = self._margin_position(rows)
-        mode, leverage = row["mgnMode"], row.get("lever")
-        if mode == "cross" and leverage == "":  # portfolio margin
-            return None
-        return PositionLeverage(mode, parse_position_leverage(leverage))
+        if active := self._active_position(rows):
+            return active[0]
+        modes = [row.get("mgnMode") for row in rows]
+        if any(mode not in MARGIN_MODES for mode in modes) or len(set(modes)) != len(modes):
+            raise TransportError("okx invalid flat margin positions")
+        return None
+
+    async def read_margin(self, leg: LegKey, *, opening_mode: str | None = None) -> PositionLeverage | None:
+        row = await self._open_margin_position(leg)
+        if row is None:
+            if opening_mode is None:
+                return None
+            # A flat swap has independent leverage settings for each order mode.
+            if opening_mode not in MARGIN_MODES:
+                raise TransportError("okx invalid opening margin mode")
+            status, body = await self._rest.signed(
+                "GET", "/api/v5/account/leverage-info", {"instId": leg.raw_symbol, "mgnMode": opening_mode})
+            row = _first_row(body) if _ok(status, body) else None
+            if (row is None or len(body["data"]) != 1 or row.get("instId") != leg.raw_symbol
+                    or row.get("mgnMode") != opening_mode or row.get("posSide") != "net"):
+                raise TransportError("okx leverage response does not confirm the requested net contract")
+        elif row["mgnMode"] == "cross" and row.get("lever") == "":  # open portfolio margin position
+            return PositionLeverage("cross", None, effective=True)
+        return PositionLeverage(row["mgnMode"], parse_position_leverage(row.get("lever")))
 
     async def set_leverage(self, leg: LegKey, leverage: int, *, mode: str) -> None:
         status, body = await self._rest.signed(
@@ -391,8 +410,8 @@ class OkxAdapter:
         leverage for the deal's margin mode. Orders carry tdMode themselves."""
         if leg.market != MARKET_PERP:
             return None
-        mode = "isolated" if margin_mode == "isolated" else "cross"
-        warnings: list[str] = []
+        if margin_mode not in MARGIN_MODES:
+            return f"{SETUP_ERROR_MARGIN_MODE_UNAVAILABLE}: swap margin mode is required"
         try:
             status, resp = await self._rest.signed("GET", "/api/v5/account/config")
             row = _first_row(resp) if _ok(status, resp) else None
@@ -414,56 +433,43 @@ class OkxAdapter:
                         f"{code} {msg}"
                     )
             if leverage:
-                await self.set_leverage(leg, leverage, mode=mode)
+                await self.set_leverage(leg, leverage, mode=margin_mode)
         except NotSentError:
             raise
         except TransportError as exc:
-            warnings.append(f"venue unreachable during setup: {exc}")
-        if warnings:
-            return "; ".join(warnings)
+            return f"venue unreachable during setup: {exc}"
         return None
 
     async def _position_td_mode(self, leg: LegKey, *, opening_token: tuple | None = None) -> str:
-        """One unambiguous native margin bucket; never guess cross.
-
-        The feed's confirmed position took its mode from the row that gave its
-        quantity, stream or REST, so a refused stale frame changes neither.
-        Otherwise one REST read decides.
-        """
+        """A closing frame keeps the previous mode for its clock only."""
         feed = placement_feed(self) or market_feed(self, "account")
         confirmed = feed.confirmed_position(leg) if feed is not None else None
-        if confirmed is not None and confirmed.margin_mode in MARGIN_MODES:
+        if confirmed is not None and confirmed.signed_qty and confirmed.margin_mode in MARGIN_MODES:
             return confirmed.margin_mode
-        rows = await self._position_rows(leg)
-        flat_entry = (opening_token is not None and confirmed is not None and confirmed.signed_qty == 0
-                      and feed.read_is_current(leg, opening_token) and feed.confirmed_position(leg) is confirmed)
-        return self._margin_position(rows, flat_entry=flat_entry)["mgnMode"]
-
-    @classmethod
-    def _margin_position(cls, rows: list[dict], *, flat_entry: bool = False) -> dict:
-        active = cls._active_position(rows)
-        if active is not None:
-            return active[0]
-        if any(row.get("mgnMode") not in MARGIN_MODES for row in rows):
-            raise TransportError("okx position margin mode is unreadable")
-        if len(rows) == 1:
-            return rows[0]
-        # Empty or distinct flat buckets cannot select a mode for a new entry.
-        # Incomplete or duplicate rows do not establish a permanent refusal.
-        if flat_entry and len({row["mgnMode"] for row in rows}) == len(rows):
-            raise NotSentError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, reject_class=RejectClass.PERMISSION)
-        raise TransportError("okx position margin mode is ambiguous")
+        row = await self._open_margin_position(leg)
+        if opening_token is not None and confirmed is not None and confirmed.signed_qty == 0:
+            # From flat, REST can confirm the refusal or require reconciliation.
+            # It cannot supply a mode for an entry the user did not authorize.
+            if row is None and feed.read_is_current(leg, opening_token) and feed.usable(leg):
+                raise NotSentError(SETUP_ERROR_MARGIN_MODE_UNAVAILABLE, reject_class=RejectClass.PERMISSION)
+            if row is not None and feed.usable(leg):
+                feed.recheck(key=feed.key(leg))
+            raise TransportError("okx flat position awaits confirmation")
+        if row is not None:
+            return row["mgnMode"]
+        raise TransportError("okx position has no confirmed margin mode")
 
     # ---- orders ----
 
     async def prepare_submission(self, leg: LegKey, side: str, qty: float, planned_price: float, *,
-                                 client_order_id: str | None, reduce_only: bool, margin: LegMargin | None = None):
+                                 client_order_id: str | None, reduce_only: bool, margin: LegMargin | None = None,
+                                 expected_flat: bool | None = None):
         # Check instrument, size and mode before either entry can dispatch, even
         # when the peer signs independently. Keep reductions at placement.
         args = leg, side, qty, planned_price, client_order_id, reduce_only, margin
         if reduce_only:
             return partial(self._place_order, *args)
-        return await self._prepare_order(*args)
+        return await self._prepare_order(*args, expected_flat=expected_flat)
 
     async def place_order(self, leg: LegKey, side: str, qty: float, planned_price: float,
                           client_order_id: str | None = None, reduce_only: bool = False,
@@ -479,7 +485,8 @@ class OkxAdapter:
         return submit if isinstance(submit, ExecutionResult) else await submit(slippage_pct=slippage_pct)
 
     async def _prepare_order(self, leg: LegKey, side: str, qty: float, planned_price: float,
-                             client_order_id: str | None, reduce_only: bool, margin: LegMargin | None):
+                             client_order_id: str | None, reduce_only: bool, margin: LegMargin | None, *,
+                             expected_flat: bool | None = None):
         try:
             rules = await self._instrument(leg)
         except (TransportError, KeyError, TypeError, ValueError, ArithmeticError):
@@ -521,7 +528,20 @@ class OkxAdapter:
                     client_order_id)
             body["sz"] = format(contracts.normalize(), "f")
             feed = placement_feed(self) or market_feed(self, "account")
+
+            def check_position(position: PositionSnapshot | None):
+                # A new entry and a top-up have different sources of tdMode.
+                if expected_flat is not None and position is not None and (position.signed_qty == 0) != expected_flat:
+                    if feed.usable(leg):
+                        feed.recheck(key=feed.key(leg))
+                    raise NotSentError("OKX position disagrees with the order ledger",
+                                       reject_class=RejectClass.POSITION_PENDING)
+
             try:
+                if expected_flat is not None:
+                    if feed is None:
+                        raise TransportError("okx position stream unavailable")
+                    check_position(feed.position(leg))
                 if margin is not None:
                     mode = margin.mode
                 else:
@@ -570,10 +590,11 @@ class OkxAdapter:
             if native is not None and (native is previous_native or (
                     margin is None and (native.read_at is None or native.read_at < mode_read_at))):
                 native = None
+            check_position(current or native)
             current_mode = current.margin_mode if current is not None and current.signed_qty else None
             native_mode = native.margin_mode if native is not None and native.signed_qty else None
             if margin is not None:
-                if feed.requires_position_read(leg):
+                if feed.requires_position_read(leg, expected_flat=expected_flat, expected_mode=mode):
                     raise NotSentError("OKX margin mode awaits a fresh position read",
                                        reject_class=RejectClass.POSITION_PENDING)
                 if (current_mode or native_mode) not in (None, mode):
@@ -663,7 +684,7 @@ class OkxAdapter:
             reject_class = classify(code, msg)
             return ExecutionResult.rejected(
                 reject_class,
-                f"{code} {msg}".strip(),
+                "trading_permission_missing" if code == _CRYPTO_TRADE_DENIED else f"{code} {msg}".strip(),
                 cid,
                 reply.retry_after_sec
                 if reject_class is RejectClass.RATE_LIMIT else None,

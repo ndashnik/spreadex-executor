@@ -62,6 +62,7 @@ from executor.instructions import (
     entry_turnover_limit,
     narrows_order,
     opening_portion_limit,
+    parse_opening_permission,
 )
 from executor.models import LegKey
 from executor.observability import timed
@@ -560,18 +561,18 @@ _POSITION_LOCK_SQL = """insert into guard_position_journal(account_id, position_
     on conflict(account_id, position_key) do update set account_id=excluded.account_id where false"""
 
 
-# An edit preserves the original setup only until the first committed renewal.
-# Only a leg entering from flat can need it. Check once for both legs,
-# excluding proposals that never took effect.
-_ADMISSION_FACTS_SQL = """
+# A policy edit preserves the original setup only until the first committed
+# renewal. Margin refresh and dispatch must agree even after several edits.
+_NO_COMMITTED_RENEWAL_SQL = """not exists (
+    select from live_order_authorizations
+    where deal_id = {deal_id} and order_id = $5 and id <> order_id
+      and not is_policy_edit and committed_at is not null
+)"""
+_ADMISSION_FACTS_SQL = f"""
     select facts.*, case when facts."authorization" ->> 'id' <> $5
-        and '0'::jsonb in (facts.grant_row #> '{position_ledger,buy,qty}',
-                           facts.grant_row #> '{position_ledger,sell,qty}')
-        then not exists (
-            select from live_order_authorizations
-            where deal_id = $2 and order_id = $5 and id <> order_id
-              and not is_policy_edit and committed_at is not null
-        ) else false end as keeps_original_setup
+        and '0'::jsonb in (facts.grant_row #> '{{position_ledger,buy,qty}}',
+                           facts.grant_row #> '{{position_ledger,sell,qty}}')
+        then {_NO_COMMITTED_RENEWAL_SQL.format(deal_id="$2")} else false end as keeps_original_setup
     from guard_admission_facts($1,$2,$3,$4,$5,$6,$7::jsonb) facts"""
 _CLAIM_ATTEMPTS_SQL = "select * from guard_claim_attempts($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb)"
 # Claims that found their facts changed are checked again on the new facts.
@@ -1939,9 +1940,15 @@ class GuardStore:
         if order is not None:
             original_deal = None if order["started_position"] else order["deal_id"]
             renewed_order = None if order["id"] == order["order_id"] else order["order_id"]
+            saved = _decode_json(order["open_params"])
+            # Original confirmations always cover the full setup. On renewal
+            # the stored scope distinguishes approval from inherited settings.
+            if renewed_order is None and open_params is not None:
+                saved = parse_opening_permission(saved)
+                open_params = parse_opening_permission(open_params)
             matches = (not order["is_policy_edit"] and original_deal == deal_id
                        and renewed_order == order_id and entry_prices is None
-                       and _decode_json(order["open_params"]) == open_params
+                       and saved == open_params
                        and _decode_json(order["open_target"]) == open_target)
         else:
             # A position-only grant can later acquire opening terms. Its
@@ -3031,8 +3038,10 @@ class GuardStore:
                 raise PermissionError("opening requires an order identity")
             return None
         pool = await get_postgres_pool()
-        # Active dispatch and historical reads need only the authorization itself.
         check = f", {_CURRENT_OPEN_ORDER_SQL} as is_current" if allow_pending and enforce_active else ""
+        if scope.authorization_id != scope.order_id:
+            check += f""", case when a.is_policy_edit then {_NO_COMMITTED_RENEWAL_SQL.format(deal_id="$3")}
+                               else false end as keeps_original_setup"""
         row = await pool.fetchrow(f"select a.*{check} {_ORDER_BY_SCOPE_SQL}",
             scope.authorization_id, scope.grant_id, scope.deal_id, int(scope.user_id), scope.order_id)
         if row is None:
